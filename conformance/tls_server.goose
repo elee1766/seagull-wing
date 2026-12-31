@@ -15,7 +15,7 @@ import slot_pool;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import seagull from "elee1766/seagull@main";
+import seagull from "../../seagull-perf";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.tls;
@@ -62,7 +62,7 @@ fn is_http_request(buf: const u8[:]) -> bool {
 // Never asserts on untrusted peer input or handshake/record failures; always
 // closes `st.tls` cleanly so `wing_tls` endpoint slots are recycled.
 coro fn tls_conn_task(
-    c:  seagull::Conn&<u32 in seagull::conns.items>,
+    c:  seagull::Conn&,
     st: ConnState&<u32 in conn_states.items>,
 ) -> bool resume seagull::Event {
     var hs_st = wing_tls::TlsBackendStatus.Error;
@@ -173,22 +173,26 @@ fn on_accept(fd: i32, more: bool) {
         let _ = seagull::tcp_configure_accepted(fd);
         let slot = seagull::task_alloc(0);
         ensure_slot_entry(slot);
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-        let st_lin = conn_states.take(ConnState { .. });
-        let f = srv_frames.take(tls_conn_task { c_lin, st_lin });
-        seagull::task_attach_conn(slot, c_lin);
-        let prev_f = replace(slot_table[slot].frame, f);
-        if prev_f { srv_frames.release(prev_f); }
-        let prev_s = replace(slot_table[slot].state, st_lin);
-        if prev_s {
-            seagull_wing_tls::tls_close(prev_s.tls);
-            conn_states.release(prev_s);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+        if cid == seagull::CONN_NONE {
+            seagull::close_sync(fd);
+        } else {
+            let st_lin = conn_states.take(ConnState { .. });
+            let f = srv_frames.take(tls_conn_task { seagull::conns[cid], st_lin });
+            seagull::task_attach_conn(slot, cid);
+            let prev_f = replace(slot_table[slot].frame, f);
+            if prev_f { srv_frames.release(prev_f); }
+            let prev_s = replace(slot_table[slot].state, st_lin);
+            if prev_s {
+                seagull_wing_tls::tls_close(prev_s.tls);
+                conn_states.release(prev_s);
+            }
+            slot_table[slot].active = true;
+            seagull::task_wake(slot, seagull::Event.Started);
         }
-        slot_table[slot].active = true;
-        seagull::task_wake(slot, seagull::Event.Started);
     }
     if !more && !seagull::reactor_should_stop() && g_listen_fd >= 0 {
-        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, false);
+        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, true);
     }
 }
 
@@ -452,7 +456,7 @@ fn main() {
     }
 
     let actual_port = seagull::sock_local_port(g_listen_fd);
-    if actual_port <= 0 || seagull_tcp::tcp_arm_accept(g_listen_fd, false, false) != 0 {
+    if actual_port <= 0 || seagull_tcp::tcp_arm_accept(g_listen_fd, false, true) != 0 {
         write_stderr("failed to arm accept\n");
         seagull::close_sync(g_listen_fd);
         if sfd >= 0 { seagull::close_sync(sfd); }

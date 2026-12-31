@@ -3,7 +3,7 @@
 import std;
 import os;
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
-import seagull from "elee1766/seagull@main";
+import seagull from "../../seagull-perf";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.dns;
@@ -578,27 +578,19 @@ coro fn dns_server_coro(srv_fd: i32) -> bool resume seagull::Event {
             continue;
         }
 
-        // Copy payload and recycle rx_id unconditionally so zero PBUF_RING buffers ever leak.
-        var qbuf: u8[4096] = [0; 4096];
+        // Handle query directly from zero-copy PBUF_RING slice and recycle rx_id immediately.
         let plen = g_srv_meta.payload_len;
-        var read_ok = false;
+        var handled = false;
         if plen > 0 && plen <= RX_BUF_CAP {
-            let n = seagull::rx_read(
-                seagull::reactor.ring,
-                rx_id,
-                g_srv_meta.payload_offset,
-                qbuf[..plen],
-            );
-            read_ok = n == plen as i32;
+            let wire = seagull_udp::dgram_payload_slice(rx_id, g_srv_meta);
+            if wire.len == plen {
+                handled = handle_dns_packet(wire, g_srv_reply);
+            }
         }
         seagull::rx_recycle(seagull::reactor.ring, rx_id);
         seagull::shard_metrics.rx_recycled += 1;
 
-        if !read_ok {
-            continue;
-        }
-
-        if handle_dns_packet(qbuf[..plen], g_srv_reply) {
+        if handled {
             let _ = seagull_udp::send_dgram_bytes(
                 srv_fd,
                 false,

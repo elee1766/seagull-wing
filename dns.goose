@@ -4,7 +4,7 @@ namespace seagull_wing_dns;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
-import seagull from "elee1766/seagull@main";
+import seagull from "../seagull-perf";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.dns;
@@ -231,22 +231,24 @@ fn dns_consume_rx_dgram(
         return 0;
     }
 
-    var rx_buf: u8[2048] = [0; 2048];
-    let n = seagull::rx_read(seagull::reactor.ring, rx_id, meta.payload_offset, rx_buf[..plen]);
-    seagull::rx_recycle(seagull::reactor.ring, rx_id);
-    seagull::shard_metrics.rx_recycled += 1;
-
-    if n != plen as i32 {
+    let wire = seagull_udp::dgram_payload_slice(rx_id, meta);
+    if wire.len != plen {
+        seagull::rx_recycle(seagull::reactor.ring, rx_id);
+        seagull::shard_metrics.rx_recycled += 1;
         return -1;
     }
 
-    let wire = rx_buf[..plen];
     let rx_tx_id: u16 = ((wire[0] as u16) << 8) | wire[1];
     if rx_tx_id != tx_id {
+        seagull::rx_recycle(seagull::reactor.ring, rx_id);
+        seagull::shard_metrics.rx_recycled += 1;
         return 0;
     }
 
-    if !wing_dns::parse_response_into(wire, out_resp) {
+    let parsed = wing_dns::parse_response_into(wire, out_resp);
+    seagull::rx_recycle(seagull::reactor.ring, rx_id);
+    seagull::shard_metrics.rx_recycled += 1;
+    if !parsed {
         return -1;
     }
     if !out_resp.is_response || out_resp.tx_id != tx_id {

@@ -7,7 +7,7 @@ import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import seagull from "elee1766/seagull@main";
+import seagull from "../seagull-perf";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.tls;
@@ -199,119 +199,79 @@ fn tls_open_from_client_ctx(
     return wing_tls::TlsBackendStatus.Ok;
 }
 
-// Internal non-coro helper: feeds any stashed bytes in `c.residual` into `s.ep`,
-// preserving any unconsumed tail in `c.residual` (and clearing it when empty).
+// Internal non-coro helper: feeds any stashed bytes in residual into `s.ep`,
+// preserving any unconsumed tail in residual (and clearing it when empty).
 fn tls_feed_residual(c: seagull::Conn&, s: TlsConn&) -> i64, wing_tls::TlsBackendStatus {
-    let rlen = c.residual.len;
-    if rlen <= 0 {
+    let res = seagull::conn_residual(c);
+    if res.len <= 0 {
         return 0, wing_tls::TlsBackendStatus.Ok;
     }
-    let fed, st = wing_tls::tls_endpoint_feed_wire(s.ep, c.residual[..rlen]);
+    let fed, st = wing_tls::tls_endpoint_feed_wire(s.ep, res);
     if fed > 0 {
-        if fed >= rlen {
-            seagull::conn_clear_residual(c);
-        } else {
-            var tail: u8[>..] = [];
-            tail.append(c.residual[fed..rlen]);
-            seagull::conn_set_residual(c, tail[..]);
-        }
+        seagull::conn_consume_residual(c, fed);
     }
     return fed, st;
 }
 
-// Internal non-coro helper: drains one `PBUF_RING` chunk (`rx_id`, `rx_len`),
-// recycles `rx_id` immediately, feeds bytes into `s.ep`, and stashes any
-// unconsumed tail in `c.residual`. Keeps scratch buffers off coroutine frames.
+// Internal non-coro helper: feeds one zero-copy `PBUF_RING` slice (`rx_slice`)
+// directly into `s.ep` (ZERO scratch buffer, ZERO C FFI copy), recycles `rx_id`
+// immediately, and stashes any unconsumed tail in residual.
 fn tls_ingest_rx_buf(
     c:      seagull::Conn&,
     s:      TlsConn&,
     rx_id:  u16,
     rx_len: u32,
 ) -> i64, wing_tls::TlsBackendStatus {
-    let total = rx_len as i64;
-    if total <= 0 {
+    if rx_len == 0 {
         seagull::rx_recycle(c.ring, rx_id);
         seagull::shard_metrics.rx_recycled += 1;
         return 0, wing_tls::TlsBackendStatus.Ok;
     }
 
-    var tmp: u8[4096] = [0; 4096];
-    var off: i64 = 0;
-    var total_fed: i64 = 0;
-    var last_st = wing_tls::TlsBackendStatus.Ok;
-    var leftover: u8[>..] = [];
-
-    while off < total {
-        let rem = total - off;
-        let chunk = if rem > TLS_WIRE_CHUNK_LEN { TLS_WIRE_CHUNK_LEN } else { rem };
-        let got = seagull::rx_read(c.ring, rx_id, off as u32, tmp[..chunk]);
-        if got <= 0 {
-            break;
-        }
-        s.wire_rx_bytes += got as u64;
-        if leftover.len > 0 {
-            leftover.append(tmp[..got]);
+    let wire = seagull::rx_slice(rx_id, 0, rx_len);
+    s.wire_rx_bytes += wire.len as u64;
+    let fed, st = wing_tls::tls_endpoint_feed_wire(s.ep, wire);
+    let used = if fed > 0 { fed } else { 0 };
+    if used < wire.len {
+        let cur = seagull::conn_residual(c);
+        if cur.len > 0 {
+            var combined: u8[>..] = [];
+            combined.append(cur);
+            combined.append(wire[used..]);
+            seagull::conn_set_residual(c, combined[..]);
         } else {
-            let fed, st = wing_tls::tls_endpoint_feed_wire(s.ep, tmp[..got]);
-            last_st = st;
-            if fed > 0 {
-                total_fed += fed;
-            }
-            if fed < got {
-                let start = if fed > 0 { fed } else { 0 };
-                leftover.append(tmp[start..got]);
-            }
-            if st != wing_tls::TlsBackendStatus.Ok && st != wing_tls::TlsBackendStatus.WantWrite {
-                off += got;
-                break;
-            }
+            seagull::conn_set_residual(c, wire[used..]);
         }
-        off += got;
     }
 
     seagull::rx_recycle(c.ring, rx_id);
     seagull::shard_metrics.rx_recycled += 1;
 
-    if leftover.len > 0 {
-        if c.residual.len > 0 {
-            var combined: u8[>..] = [];
-            combined.append(c.residual[..]);
-            combined.append(leftover[..]);
-            seagull::conn_set_residual(c, combined[..]);
-        } else {
-            seagull::conn_set_residual(c, leftover[..]);
-        }
+    if used > 0 && st == wing_tls::TlsBackendStatus.WantWrite {
+        return used, wing_tls::TlsBackendStatus.Ok;
     }
-
-    if total_fed > 0 && last_st == wing_tls::TlsBackendStatus.WantWrite {
-        return total_fed, wing_tls::TlsBackendStatus.Ok;
-    }
-    return total_fed, last_st;
+    return used, st;
 }
 
 // Internal non-coro helper: drains up to `cap` bytes of outbound TLS ciphertext
-// from `s.ep` directly into TX slab `tx_id`. Keeps stack scratch off coroutine frames.
+// from `s.ep` DIRECTLY into Goose-owned TX slab `tx_slice(tx_id)` (zero copy!).
 fn tls_drain_to_tx(
     ring:  u64,
     tx_id: u16,
     cap:   i64,
     s:     TlsConn&,
 ) -> i64, bool {
-    var tmp: u8[4096] = [0; 4096];
+    let _ = ring;
+    let dst = seagull::tx_slice(tx_id);
+    let limit = if cap < dst.len { cap } else { dst.len };
     var filled: i64 = 0;
-    while filled < cap {
-        let space = cap - filled;
-        let want = if space > TLS_WIRE_CHUNK_LEN { TLS_WIRE_CHUNK_LEN } else { space };
-        let n, st = wing_tls::tls_endpoint_drain_wire(s.ep, tmp[..want]);
+    while filled < limit {
+        let n, st = wing_tls::tls_endpoint_drain_wire(s.ep, dst[filled..limit]);
         if st != wing_tls::TlsBackendStatus.Ok {
             return 0, false;
         }
         if n <= 0 {
             break;
-        }
-        let written = seagull::tx_write(ring, tx_id, filled as u32, tmp[..n]);
-        if written < n {
-            return 0, false;
         }
         filled += n;
     }
@@ -324,7 +284,7 @@ fn tls_drain_to_tx(
 // Seagull TX slab and sends it over `c` via `seagull_tcp::send_all`
 // (coalescing non-final slabs with `SEND_F_MORE`).
 coro fn tls_flush_wire(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
@@ -333,22 +293,18 @@ coro fn tls_flush_wire(
         return true;
     }
 
-    var tx_id: u16 = 0;
-    var cap: i64 = 0;
-    {
-        let h = seagull_tcp::tx_buf_take_best(c.ring, initial_pending > 4096);
-        if !h {
-            seagull::shard_metrics.tx_alloc_fails += 1;
-            return false;
-        }
-        tx_id = h.id;
-        cap = seagull::tx_capacity(c.ring, tx_id);
-        if cap <= 0 {
-            seagull::tx_buf_release(c.ring, h);
-            return false;
-        }
-        seagull::conn_park_tx(c, h);
+    let raw_tx = seagull_tcp::tx_alloc_best(c.ring, initial_pending > 4096);
+    if raw_tx < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return false;
     }
+    let tx_id = raw_tx as u16;
+    let cap = seagull::tx_capacity(c.ring, tx_id);
+    if cap <= 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return false;
+    }
+    seagull::conn_park_tx(c, tx_id);
 
     for _ in TLS_MAX_FLUSH_CHUNKS {
         let filled, dok = tls_drain_to_tx(c.ring, tx_id, cap, s);
@@ -378,7 +334,7 @@ coro fn tls_flush_wire(
 // completion and feeds it into `s.ep`.
 // Surfaces raw TCP EOF before `close_notify` as `TlsBackendStatus.UnexpectedEof`.
 coro fn tls_pump_rx(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     timeout_ms: u32,
 ) -> i64, wing_tls::TlsBackendStatus resume seagull::Event {
@@ -414,7 +370,7 @@ coro fn tls_pump_rx(
 // from `c` into `out_record` via `seagull_tcp::recv_exact`.
 // Returns `(record_len, true)` on success or `(0, false)` on EOF/error.
 coro fn tls_recv_wire_record(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     out_record: u8[:],
     timeout_ms: u32,
 ) -> i64, bool resume seagull::Event {
@@ -446,7 +402,7 @@ coro fn tls_recv_wire_record(
 // Drives an already-opened `TlsConn` (`s.ep`) through the TLS 1.3 handshake
 // state machine over `c`.
 coro fn tls_handshake(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     timeout_ms: u32,
 ) -> wing_tls::TlsBackendStatus resume seagull::Event {
@@ -487,7 +443,7 @@ coro fn tls_handshake(
 // Opens a TLS 1.3 client endpoint from `cfg` (defaulting to fail-closed
 // `SystemOnly`) and completes the handshake over `c`. Closes `out` on failure.
 coro fn tls_client_handshake(
-    c:                         seagull::Conn&<u32 in seagull::conns.items>,
+    c:                         seagull::Conn&,
     cfg:                       const wing_tls::TlsBackendConfig&,
     out:                       TlsConn&,
     timeout_ms:                u32,
@@ -508,7 +464,7 @@ coro fn tls_client_handshake(
 // `SystemOnly`) and completes the handshake over `c`.
 // Preserves `out` when paused at `NeedSniCredentials`; closes on failure.
 coro fn tls_server_handshake(
-    c:                         seagull::Conn&<u32 in seagull::conns.items>,
+    c:                         seagull::Conn&,
     cfg:                       const wing_tls::TlsBackendConfig&,
     out:                       TlsConn&,
     timeout_ms:                u32,
@@ -528,7 +484,7 @@ coro fn tls_server_handshake(
 // Opens a client `TlsConn` from a shared native OpenSSL/BoringSSL/AWS-LC `TlsClientCtx`
 // and completes the TLS 1.3 handshake over `c`.
 coro fn tls_client_handshake_ctx(
-    c:           seagull::Conn&<u32 in seagull::conns.items>,
+    c:           seagull::Conn&,
     ctx:         const wing_tls::TlsClientCtx&,
     server_name: const u8[:],
     alpn_wire:   const u8[:],
@@ -549,7 +505,7 @@ coro fn tls_client_handshake_ctx(
 // Opens a server `TlsConn` from a shared native OpenSSL/BoringSSL/AWS-LC `TlsServerCtx`
 // and completes the TLS 1.3 handshake over `c`.
 coro fn tls_server_handshake_ctx(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     ctx:        const wing_tls::TlsServerCtx&,
     out:        TlsConn&,
     timeout_ms: u32,
@@ -570,7 +526,7 @@ coro fn tls_server_handshake_ctx(
 // Seals one chunk of `plaintext` into TLS 1.3 ciphertext via `s.ep` and flushes
 // it over `c`. Returns `(plaintext_bytes_sent, status)`.
 coro fn tls_send_record(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     plaintext:  const u8[:],
     timeout_ms: u32,
@@ -594,7 +550,7 @@ coro fn tls_send_record(
 
 // Encrypts and sends the entire `plaintext` slice over `c` via `tls_send_record`.
 coro fn tls_send(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     plaintext:  const u8[:],
     timeout_ms: u32,
@@ -633,7 +589,7 @@ coro fn tls_send(
 // Returns `(bytes_read, TlsBackendStatus.Ok)` on data, `(0, Closed)` on
 // authenticated `close_notify`, or `(0, UnexpectedEof/Error)` on truncation/failure.
 coro fn tls_recv_record(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     dst:        u8[:],
     timeout_ms: u32,
@@ -686,7 +642,7 @@ coro fn tls_recv_record(
 // Returns `(n, true)` on data (`n > 0`), `(0, true)` on clean `close_notify`,
 // and `(0, false)` on truncation (`UnexpectedEof`) or TLS error.
 coro fn tls_recv(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     dst:        u8[:],
     timeout_ms: u32,
@@ -710,7 +666,7 @@ coro fn tls_recv(
 
 // Reads and decrypts exactly `dst.len` application bytes into `dst`.
 coro fn tls_recv_exact(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     dst:        u8[:],
     timeout_ms: u32,
@@ -736,7 +692,7 @@ coro fn tls_recv_exact(
 // Sends an RFC 8446 Section 6.1 encrypted `close_notify` alert and flushes it
 // over `c`. Idempotent if already sent.
 coro fn tls_close_notify(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    c:          seagull::Conn&,
     s:          TlsConn&,
     timeout_ms: u32,
 ) -> bool resume seagull::Event {

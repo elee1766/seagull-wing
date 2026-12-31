@@ -8,7 +8,7 @@ import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import seagull from "elee1766/seagull@main";
+import seagull from "../seagull-perf";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.quic;
@@ -210,21 +210,17 @@ fn server_feed_rx(
 
     let ts = safe_now_ns(now_ns);
     let nseg = seagull_udp::dgram_gro_count(meta);
-    var seg_buf: u8[2048] = [0; 2048];
     var fed: u32 = 0;
 
     for s in nseg {
-        let off, slen = seagull_udp::dgram_gro_segment(meta, s);
-        if slen == 0 || slen > MAX_DGRAM_BUF_BYTES {
+        let seg = seagull_udp::dgram_segment_slice(rx_id, meta, s);
+        if seg.len == 0 || seg.len > MAX_DGRAM_BUF_BYTES {
             continue;
         }
-        let n = seagull::rx_read(seagull::reactor.ring, rx_id, off, seg_buf[..slen]);
-        if n == slen as i32 {
-            let _ = wing_quic::quic_server_feed_datagram(
-                srv.ep, seg_buf[..slen], peer_ip[..], peer_port, ts,
-            );
-            fed += 1;
-        }
+        let _ = wing_quic::quic_server_feed_datagram(
+            srv.ep, seg, peer_ip[..], peer_port, ts,
+        );
+        fed += 1;
     }
     return fed;
 }
@@ -413,21 +409,17 @@ fn endpoint_feed_rx(
 
     let ts = safe_now_ns(now_ns);
     let nseg = seagull_udp::dgram_gro_count(meta);
-    var seg_buf: u8[2048] = [0; 2048];
     var fed: u32 = 0;
 
     for s in nseg {
-        let off, slen = seagull_udp::dgram_gro_segment(meta, s);
-        if slen == 0 || slen > MAX_DGRAM_BUF_BYTES {
+        let seg = seagull_udp::dgram_segment_slice(rx_id, meta, s);
+        if seg.len == 0 || seg.len > MAX_DGRAM_BUF_BYTES {
             continue;
         }
-        let n = seagull::rx_read(seagull::reactor.ring, rx_id, off, seg_buf[..slen]);
-        if n == slen as i32 {
-            let _ = wing_quic::quic_endpoint_feed_datagram(
-                sock.ep, seg_buf[..slen], peer_ip[..], peer_port, ts,
-            );
-            fed += 1;
-        }
+        let _ = wing_quic::quic_endpoint_feed_datagram(
+            sock.ep, seg, peer_ip[..], peer_port, ts,
+        );
+        fed += 1;
     }
     return fed;
 }

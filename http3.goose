@@ -8,7 +8,7 @@ import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import seagull from "elee1766/seagull@main";
+import seagull from "../seagull-perf";
 import seagull.udp;
 import quic;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";

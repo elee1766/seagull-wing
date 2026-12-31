@@ -5,7 +5,7 @@ import std;
 import os;
 import slot_pool;
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
-import seagull from "elee1766/seagull@main";
+import seagull from "../../seagull-perf";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.spar;
@@ -71,7 +71,7 @@ var g_cli_s3_len:   i64                        = 0;
 
 // ---- Server coroutine handling all 3 test stages ----
 coro fn server_handler(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     stage: i32,
 ) -> bool resume seagull::Event {
     if stage == 1 {
@@ -263,9 +263,10 @@ coro fn client_handler(
         let fd, cok = result(cf);
         assert(cok && fd >= 0);
 
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-        let c .= c_lin;
-        seagull::task_attach_conn(slot, c_lin);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+        assert(cid != seagull::CONN_NONE);
+        let c .= seagull::conns[cid];
+        seagull::task_attach_conn(slot, cid);
 
         wing_spar::h1_reset(g_cli_h1, wing_spar::Role.Client, false);
         g_cli_rx_len = 0;
@@ -355,9 +356,10 @@ coro fn client_handler(
         let fd, cok = result(cf);
         assert(cok && fd >= 0);
 
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-        let c .= c_lin;
-        seagull::task_attach_conn(slot, c_lin);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+        assert(cid != seagull::CONN_NONE);
+        let c .= seagull::conns[cid];
+        seagull::task_attach_conn(slot, cid);
 
         g_cli_h2 = wing_spar::H2Conn { role: wing_spar::Role.Client, .. };
         g_cli_h2_rxlen = 0;
@@ -498,9 +500,10 @@ fn on_accept(fd: i32, more: bool) {
     let _ = seagull::tcp_configure_accepted(fd);
     let slot = seagull::task_alloc(0);
     ensure_slot_entry(slot);
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-    let f = srv_frames.take(server_handler { c_lin, g_test_stage });
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+    assert(cid != seagull::CONN_NONE);
+    let f = srv_frames.take(server_handler { seagull::conns[cid], g_test_stage });
+    seagull::task_attach_conn(slot, cid);
     let prev = replace(slot_table[slot].srv, f);
     if prev { srv_frames.release(prev); }
     slot_table[slot].kind = KIND_SERVER;

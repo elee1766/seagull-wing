@@ -8,7 +8,7 @@ import slot_pool;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import seagull from "elee1766/seagull@main";
+import seagull from "../../seagull-perf";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.tls;
@@ -47,7 +47,7 @@ var g_wire_records_inspected: i32 = 0;
 
 // ---- Server coroutine ----
 coro fn tls_server_task(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
 ) -> bool resume seagull::Event {
     let hs_st = seagull_wing_tls::tls_server_handshake(c, g_srv_cfg, g_srv_tls, TEST_TIMEOUT_MS);
     assert(hs_st == wing_tls::TlsBackendStatus.Ok);
@@ -111,9 +111,10 @@ coro fn tls_client_task(
     let fd, cok = result(cf);
     assert(cok && fd >= 0);
 
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-    let c .= c_lin;
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+    assert(cid != seagull::CONN_NONE);
+    let c .= seagull::conns[cid];
+    seagull::task_attach_conn(slot, cid);
 
     // Complete real TLS 1.3 handshake verifying X.509 Ed25519 cert + SAN + ALPN.
     let hs_st = seagull_wing_tls::tls_client_handshake(c, g_cli_cfg, g_cli_tls, TEST_TIMEOUT_MS);
@@ -242,9 +243,10 @@ fn on_accept(fd: i32, more: bool) {
     let _ = seagull::tcp_configure_accepted(fd);
     let slot = seagull::task_alloc(0);
     ensure_slot_entry(slot);
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-    let f = srv_frames.take(tls_server_task { c_lin });
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+    assert(cid != seagull::CONN_NONE);
+    let f = srv_frames.take(tls_server_task { seagull::conns[cid] });
+    seagull::task_attach_conn(slot, cid);
     let prev = replace(slot_table[slot].srv, f);
     if prev { srv_frames.release(prev); }
     slot_table[slot].kind = KIND_SERVER;
@@ -378,7 +380,7 @@ fn main() {
     assert(lp > 0);
     g_port = lp as u16;
 
-    assert(seagull_tcp::tcp_arm_accept(g_listen_fd, false, false) == 0);
+    assert(seagull_tcp::tcp_arm_accept(g_listen_fd, false, true) == 0);
 
     let cslot = seagull::task_alloc(0);
     ensure_slot_entry(cslot);

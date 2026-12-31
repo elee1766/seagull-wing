@@ -9,7 +9,7 @@ import std;
 import os;
 import slot_pool;
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
-import seagull from "elee1766/seagull@main";
+import seagull from "../../seagull-perf";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
 import wing_base.spar;
@@ -202,7 +202,7 @@ fn h2_req_free(reqs: H2ReqSlot[:], idx: i64) {
 // ---- HTTP/1.1 connection coroutine ----
 
 coro fn h1_send_head_only(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     hdr_out: u8[:],
     status: const u8[:],
     content_type: const u8[:],
@@ -219,7 +219,7 @@ coro fn h1_send_head_only(
 }
 
 coro fn h1_send_with_close(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     hdr_out: u8[:],
     status: const u8[:],
     content_type: const u8[:],
@@ -243,7 +243,7 @@ coro fn h1_send_with_close(
 }
 
 coro fn h1_conn_handler(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     bidx: u32,
 ) -> bool resume seagull::Event {
     wing_spar::h1_reset(g_h1_bufs[bidx].h1, wing_spar::Role.Server, false);
@@ -343,7 +343,7 @@ coro fn h1_conn_handler(
 // Sends response HEADERS and attempts DATA transmission; if peer flow-control
 // window blocks DATA (STEP_NEED_BYTES), queues remaining body on `reqs[slot]`.
 coro fn h2_send_or_queue_resp(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     bidx: u32,
     sid: u32,
     ridx_in: i64,
@@ -407,7 +407,7 @@ coro fn h2_send_or_queue_resp(
 }
 
 coro fn h2_flush_pending_tx(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     bidx: u32,
 ) -> bool resume seagull::Event {
     for i in g_h2_bufs[bidx].reqs.len {
@@ -435,7 +435,7 @@ coro fn h2_flush_pending_tx(
 }
 
 coro fn h2_respond_stream(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     bidx: u32,
     sid: u32,
     ridx: i64,
@@ -459,7 +459,7 @@ coro fn h2_respond_stream(
 }
 
 coro fn h2_conn_handler(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     bidx: u32,
 ) -> bool resume seagull::Event {
     g_h2_bufs[bidx].h2 = wing_spar::H2Conn { role: wing_spar::Role.Server, .. };
@@ -613,15 +613,20 @@ fn on_accept(fd: i32, more: bool) {
                 let slot = seagull::task_alloc(0);
                 ensure_slot_entry(slot);
                 release_slot_frame(slot);
-                let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-                let f = h1_frames.take(h1_conn_handler { c_lin, bidx });
-                seagull::task_attach_conn(slot, c_lin);
-                let prev = replace(slot_table[slot].h1_f, f);
-                if prev { h1_frames.release(prev); }
-                slot_table[slot].kind = KIND_H1;
-                slot_table[slot].has_buf = true;
-                slot_table[slot].buf_idx = bidx;
-                seagull::task_wake(slot, seagull::Event.Started);
+                let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+                if cid == seagull::CONN_NONE {
+                    free_h1_buf(bidx);
+                    seagull::close_sync(fd);
+                } else {
+                    let f = h1_frames.take(h1_conn_handler { seagull::conns[cid], bidx });
+                    seagull::task_attach_conn(slot, cid);
+                    let prev = replace(slot_table[slot].h1_f, f);
+                    if prev { h1_frames.release(prev); }
+                    slot_table[slot].kind = KIND_H1;
+                    slot_table[slot].has_buf = true;
+                    slot_table[slot].buf_idx = bidx;
+                    seagull::task_wake(slot, seagull::Event.Started);
+                }
             }
         } else {
             let bidx, bok = alloc_h2_buf();
@@ -631,20 +636,25 @@ fn on_accept(fd: i32, more: bool) {
                 let slot = seagull::task_alloc(0);
                 ensure_slot_entry(slot);
                 release_slot_frame(slot);
-                let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-                let f = h2_frames.take(h2_conn_handler { c_lin, bidx });
-                seagull::task_attach_conn(slot, c_lin);
-                let prev = replace(slot_table[slot].h2_f, f);
-                if prev { h2_frames.release(prev); }
-                slot_table[slot].kind = KIND_H2;
-                slot_table[slot].has_buf = true;
-                slot_table[slot].buf_idx = bidx;
-                seagull::task_wake(slot, seagull::Event.Started);
+                let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+                if cid == seagull::CONN_NONE {
+                    free_h2_buf(bidx);
+                    seagull::close_sync(fd);
+                } else {
+                    let f = h2_frames.take(h2_conn_handler { seagull::conns[cid], bidx });
+                    seagull::task_attach_conn(slot, cid);
+                    let prev = replace(slot_table[slot].h2_f, f);
+                    if prev { h2_frames.release(prev); }
+                    slot_table[slot].kind = KIND_H2;
+                    slot_table[slot].has_buf = true;
+                    slot_table[slot].buf_idx = bidx;
+                    seagull::task_wake(slot, seagull::Event.Started);
+                }
             }
         }
     }
     if !more && !seagull::reactor_should_stop() && g_listen_fd >= 0 {
-        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, false);
+        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, true);
     }
 }
 
@@ -796,7 +806,7 @@ fn main() {
         exit(1);
     }
 
-    if seagull_tcp::tcp_arm_accept(g_listen_fd, false, false) != 0 {
+    if seagull_tcp::tcp_arm_accept(g_listen_fd, false, true) != 0 {
         seagull::close_sync(g_listen_fd);
         if sfd >= 0 { seagull::close_sync(sfd); }
         seagull::reactor_shutdown();
