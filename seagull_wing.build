@@ -1,0 +1,3 @@
+// Composable package sidecar for `seagull_wing` (pure Goose bridge package;
+// native C shims come from `elee1766/seagull` and `Lemon4ksan/goose-wing`).
+exclude = ["test", "examples"];

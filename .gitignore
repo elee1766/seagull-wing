@@ -1,0 +1,12 @@
+*.o
+*.so
+*.a
+*.c.gen
+/build/
+/.goose/
+/examples/*
+!/examples/*.goose
+!/examples/*.build
+/test/test_*
+!/test/*.goose
+!/test/*.build
