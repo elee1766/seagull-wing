@@ -10,3 +10,6 @@
 /test/test_*
 !/test/*.goose
 !/test/*.build
+/conformance/*
+!/conformance/*.goose
+!/conformance/*.build

@@ -1129,6 +1129,44 @@ fn h2_encode_data_step(
     return STEP_ERROR, 0, 0;
 }
 
+// Attempts to send HTTP/2 DATA frame(s) for `stream_id` starting at `start_off`.
+// Returns the new byte offset (`>= 0`, where `== data.len` means complete and
+// `< data.len` means blocked by peer flow-control window), or `-1` on error.
+coro fn h2_try_send_data(
+    c: seagull::Conn&<u32 in seagull::conns.items>,
+    h2: wing_spar::H2Conn&,
+    stream_id: u32,
+    data: const u8[:],
+    start_off: i64,
+    end_stream: bool,
+    tx_buf: u8[:],
+    timeout_ms: u32,
+) -> i64 resume seagull::Event {
+    var off = start_off;
+    loop {
+        let rc, n, consumed = h2_encode_data_step(
+            h2, stream_id, data[off..], end_stream, tx_buf,
+        );
+        if rc == STEP_NEED_BYTES {
+            return off;
+        }
+        if rc != STEP_SEND {
+            return -1;
+        }
+        let more = off + consumed < data.len;
+        let flags: u8 = if more { seagull::SEND_F_MORE } else { 0 };
+        if n > 0 {
+            let ok = seagull_tcp::send_bytes(c, tx_buf[..n], flags, timeout_ms);
+            if !ok { return -1; }
+        }
+        off += consumed;
+        if off >= data.len {
+            return off;
+        }
+    }
+    return off;
+}
+
 // Sends HTTP/2 DATA frame(s) for `stream_id` over `c`.
 coro fn h2_send_data(
     c: seagull::Conn&<u32 in seagull::conns.items>,
@@ -1139,26 +1177,8 @@ coro fn h2_send_data(
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
-    var off: i64 = 0;
-    loop {
-        let rc, n, consumed = h2_encode_data_step(
-            h2, stream_id, data[off..], end_stream, tx_buf,
-        );
-        if rc != STEP_SEND {
-            return false;
-        }
-        let more = off + consumed < data.len;
-        let flags: u8 = if more { seagull::SEND_F_MORE } else { 0 };
-        if n > 0 {
-            let ok = seagull_tcp::send_bytes(c, tx_buf[..n], flags, timeout_ms);
-            if !ok { return false; }
-        }
-        off += consumed;
-        if off >= data.len {
-            return true;
-        }
-    }
-    return true;
+    let sent = h2_try_send_data(c, h2, stream_id, data, 0, end_stream, tx_buf, timeout_ms);
+    return sent == data.len;
 }
 
 // Sends an HTTP/2 request (HEADERS + optional DATA) on `stream_id`.
@@ -1393,9 +1413,10 @@ fn h2_needs_window_update(h2: const wing_spar::H2Conn&) -> bool {
 
 // Drives wing_spar::h2_step over live seagull_tcp until one application-level
 // H2Event (Headers, Data, Trailers, StreamReset, GoAway) is delivered or the
-// connection closes. Automatically handles client preface, SETTINGS/ACK, PING
-// ACK, and WINDOW_UPDATE control frames transparently.
-coro fn h2_drive_step(
+// connection closes. When `wake_on_control` is true, also returns `true` with
+// `H2EventKind.None` after processing inbound control frames (WINDOW_UPDATE,
+// SETTINGS, etc.) so callers can immediately flush flow-control-blocked DATA.
+coro fn h2_drive_step_ex(
     c: seagull::Conn&<u32 in seagull::conns.items>,
     h2: wing_spar::H2Conn&,
     rx_buf: u8[:],
@@ -1404,6 +1425,7 @@ coro fn h2_drive_step(
     out_ev: H2Event&,
     out_data: u8[:],
     timeout_ms: u32,
+    wake_on_control: bool,
 ) -> bool resume seagull::Event {
     var got_eof = false;
 
@@ -1429,9 +1451,17 @@ coro fn h2_drive_step(
                 out_ev.kind = H2EventKind.Closed;
                 return false;
             }
+            if wake_on_control {
+                h2_event_reset(out_ev);
+                return true;
+            }
             continue;
         }
         if rc == STEP_CONTINUE {
+            if wake_on_control {
+                h2_event_reset(out_ev);
+                return true;
+            }
             continue;
         }
         if rc == STEP_ERROR {
@@ -1477,4 +1507,17 @@ coro fn h2_drive_step(
         rx_len += got;
     }
     return false;
+}
+
+coro fn h2_drive_step(
+    c: seagull::Conn&<u32 in seagull::conns.items>,
+    h2: wing_spar::H2Conn&,
+    rx_buf: u8[:],
+    rx_len: i64&,
+    tx_buf: u8[:],
+    out_ev: H2Event&,
+    out_data: u8[:],
+    timeout_ms: u32,
+) -> bool resume seagull::Event {
+    return h2_drive_step_ex(c, h2, rx_buf, rx_len, tx_buf, out_ev, out_data, timeout_ms, false);
 }
