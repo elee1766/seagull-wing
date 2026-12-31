@@ -1,8 +1,8 @@
-// End-to-end live io_uring TCP loopback TLS 1.3 test for `seagull_wing_tls`.
-// Drives real `wing_tls` PureGoose TLS 1.3 client & server handshakes, ALPN
-// negotiation, encrypted application-data round-trips (with live wire
-// ciphertext inspection), multi-record streaming, and RFC 8446 `close_notify`
-// over Seagull's single-shard `io_uring` reactor.
+// End-to-end live io_uring TCP loopback TLS 1.3 test for `seagull_wing.tls`.
+// Verifies fail-closed `SystemOnly` default (OpenSSL / BoringSSL / AWS-LC —
+// never silently falling back to `PureGoose`), X.509 Ed25519 + SAN verification,
+// ALPN negotiation, encrypted application-data round-trips (with live wire
+// ciphertext inspection), multi-record streaming, and RFC 8446 `close_notify`.
 import std;
 import slot_pool;
 import crypto from "SorinS/goose-crypto@v1.0.0";
@@ -119,6 +119,7 @@ coro fn tls_client_task(
     let hs_st = seagull_wing_tls::tls_client_handshake(c, g_cli_cfg, g_cli_tls, TEST_TIMEOUT_MS);
     assert(hs_st == wing_tls::TlsBackendStatus.Ok);
     assert(seagull_wing_tls::tls_is_established(g_cli_tls));
+    assert(seagull_wing_tls::tls_active_backend(g_cli_tls) != wing_tls::TlsBackendKind.PureGoose);
     let alpn = seagull_wing_tls::tls_alpn(g_cli_tls);
     assert(alpn[..] == "h2");
 
@@ -280,41 +281,79 @@ fn on_step(slot: u32, ev: seagull::Event) -> seagull::Wait, bool {
 
 fn on_smp() {}
 
+fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
+    out.append("-----BEGIN ");
+    out.append(label);
+    out.append("-----\n");
+    var b64: u8[>..] = [];
+    wing_core::base64_encode(der, b64);
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(pos + 64, b64.len);
+        out.append(b64[pos..end]);
+        out.push('\n');
+        pos = end;
+    }
+    out.append("-----END ");
+    out.append(label);
+    out.append("-----\n");
+}
+
+fn build_ed25519_pkcs8_pem(seed: const u8[32]&, out_pem: u8[>..]&) {
+    out_pem.clear();
+    var der: u8[..64] = [];
+    assert(der.try_append("\x30\x2E\x02\x01\x00\x30\x05\x06\x03\x2B\x65\x70\x04\x22\x04\x20"));
+    assert(der.try_append(seed[..]));
+    append_pem_block("PRIVATE KEY", der[..], out_pem);
+}
+
 fn main() {
     print("Running seagull_wing_tls end-to-end io_uring TLS 1.3 loopback tests...");
 
-    // Build self-signed Ed25519 X.509 certificate for localhost / 127.0.0.1
-    // and pin it as the client's trust anchor (full X.509 + SAN verification).
+    // Verify system TLS backend (OpenSSL / BoringSSL / AWS-LC) is available and
+    // confirm `tls_harden_backend_kind` upgrades both PureGoose and Auto to SystemOnly.
+    assert(wing_tls::tls_backend_available(wing_tls::TlsBackendKind.SystemOnly));
+    assert(seagull_wing_tls::tls_harden_backend_kind(wing_tls::TlsBackendKind.PureGoose, false) == wing_tls::TlsBackendKind.SystemOnly);
+    assert(seagull_wing_tls::tls_harden_backend_kind(wing_tls::TlsBackendKind.Auto, false) == wing_tls::TlsBackendKind.SystemOnly);
+    assert(seagull_wing_tls::tls_harden_backend_kind(wing_tls::TlsBackendKind.PureGoose, true) == wing_tls::TlsBackendKind.PureGoose);
+
+    // Build self-signed Ed25519 X.509 certificate + PKCS#8 key PEM for localhost / 127.0.0.1.
     let srv_seed: u8[32] = [0x42; 32];
     var cert_der: u8[..2048] = [];
     assert(wing_tls::build_test_ed25519_cert_der(
         srv_seed, "localhost", "localhost", "127.0.0.1", cert_der,
     ));
+    var cert_pem: u8[>..] = [];
+    append_pem_block("CERTIFICATE", cert_der[..], cert_pem);
+    var key_pem: u8[>..] = [];
+    build_ed25519_pkcs8_pem(srv_seed, key_pem);
 
-    let trust, ok_ts = wing_tls::trust_store_alloc();
-    assert(ok_ts && wing_tls::trust_store_add_cert_der(trust, cert_der[..]));
-    defer wing_tls::trust_store_release(trust);
+    let cert_path: const u8[:] = "/tmp/seagull_wing_tls_test_cert.pem";
+    let key_path:  const u8[:] = "/tmp/seagull_wing_tls_test_key.pem";
+    assert(write_file(cert_path, cert_pem[..]));
+    assert(write_file(key_path, key_pem[..]));
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
 
+    // Intentionally leave `kind` at wing_tls's raw default (`PureGoose`) on server
+    // to prove `tls_server_handshake` enforces `SystemOnly` and NEVER runs `PureGoose`.
     g_srv_cfg = wing_tls::TlsBackendConfig {
-        kind:                   wing_tls::TlsBackendKind.PureGoose,
         is_server:              true,
-        priv_seed:              srv_seed,
         enable_session_tickets: true,
         ..
     };
-    assert(g_srv_cfg.cert_der.try_set(cert_der[..]));
+    assert(g_srv_cfg.cert_pem_file.try_set(cert_path));
+    assert(g_srv_cfg.key_pem_file.try_set(key_path));
     assert(seagull_wing_tls::tls_encode_alpn_wire("h2", g_srv_cfg.alpn_wire));
     assert(seagull_wing_tls::tls_encode_alpn_wire("http/1.1", g_srv_cfg.alpn_wire));
 
-    g_cli_cfg = wing_tls::TlsBackendConfig {
-        kind:                   wing_tls::TlsBackendKind.PureGoose,
-        is_server:              false,
-        trust_store:            trust,
-        use_system_roots:       false,
-        enable_session_tickets: true,
-        ..
-    };
+    g_cli_cfg = seagull_wing_tls::tls_client_config();
+    g_cli_cfg.use_system_roots = false;
+    g_cli_cfg.enable_session_tickets = true;
     assert(g_cli_cfg.server_name.try_set("localhost"));
+    assert(g_cli_cfg.ca_file.try_set(cert_path));
     assert(seagull_wing_tls::tls_encode_alpn_wire("h2", g_cli_cfg.alpn_wire));
 
     var rcfg = seagull::ReactorConfig { .. };
@@ -367,6 +406,8 @@ fn main() {
     seagull::close_sync(g_listen_fd);
     seagull::reactor_shutdown();
 
-    print("  [ok] TLS 1.3 loopback handshake + X.509 Ed25519 + ALPN (h2) + wire ciphertext + close_notify");
+    assert(seagull_wing_tls::tls_active_backend(g_srv_tls) != wing_tls::TlsBackendKind.PureGoose);
+    assert(seagull_wing_tls::tls_active_backend(g_cli_tls) != wing_tls::TlsBackendKind.PureGoose);
+    print("  [ok] TLS 1.3 SystemOnly (OpenSSL/BoringSSL) loopback + X.509 Ed25519 + ALPN (h2) + wire ciphertext + close_notify");
     print("ALL SEAGULL_WING_TLS TESTS PASSED");
 }

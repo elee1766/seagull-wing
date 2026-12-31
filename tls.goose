@@ -60,6 +60,49 @@ fn tls_selected_group(s: const TlsConn&) -> u16 {
     return wing_tls::tls_endpoint_selected_group(s.ep);
 }
 
+// Returns the active TLS backend kind backing `s.ep` (e.g. `SystemOpenSsl`).
+fn tls_active_backend(s: const TlsConn&) -> wing_tls::TlsBackendKind {
+    return s.ep.active_kind;
+}
+
+// Returns a fail-closed client `TlsBackendConfig` defaulting to `SystemOnly`
+// (OpenSSL / BoringSSL / AWS-LC via `WING_OPENSSL_LIB` & `WING_CRYPTO_LIB`,
+// or OS Schannel/SecureTransport — never silently falling back to `PureGoose`).
+fn tls_client_config() -> wing_tls::TlsBackendConfig {
+    return wing_tls::TlsBackendConfig {
+        kind:        wing_tls::TlsBackendKind.SystemOnly,
+        min_version: wing_tls::TlsMinVersion.Tls13,
+        is_server:   false,
+        ..
+    };
+}
+
+// Returns a fail-closed server `TlsBackendConfig` defaulting to `SystemOnly`.
+fn tls_server_config() -> wing_tls::TlsBackendConfig {
+    return wing_tls::TlsBackendConfig {
+        kind:        wing_tls::TlsBackendKind.SystemOnly,
+        min_version: wing_tls::TlsMinVersion.Tls13,
+        is_server:   true,
+        ..
+    };
+}
+
+// Enforces `SystemOnly` unless the caller explicitly opts into `PureGoose`.
+// Because `wing_tls::TlsBackendConfig.kind` defaults to `PureGoose` and `Auto`
+// can silently fall back to `PureGoose`, both are upgraded to `SystemOnly`
+// when `allow_insecure_pure_goose` is false.
+fn tls_harden_backend_kind(
+    kind:                      wing_tls::TlsBackendKind,
+    allow_insecure_pure_goose: bool,
+) -> wing_tls::TlsBackendKind {
+    if !allow_insecure_pure_goose {
+        if kind == wing_tls::TlsBackendKind.PureGoose || kind == wing_tls::TlsBackendKind.Auto {
+            return wing_tls::TlsBackendKind.SystemOnly;
+        }
+    }
+    return kind;
+}
+
 // Feeds raw wire ciphertext directly into `s.ep` (for callers that inspect or
 // frame wire records themselves via `tls_recv_wire_record`).
 fn tls_feed_wire(s: TlsConn&, wire: const u8[:]) -> i64, wing_tls::TlsBackendStatus {
@@ -79,15 +122,60 @@ fn tls_close(s: TlsConn&) {
 }
 
 // Opens a client-role `TlsConn` from `cfg` without performing any I/O yet.
+// Defaults to fail-closed `SystemOnly` (OpenSSL / BoringSSL / AWS-LC / OS TLS)
+// unless `allow_insecure_pure_goose` is explicitly true.
 // Kept non-coro so the ~12 KiB `TlsBackendConfig` copy stays off coroutine frames.
 fn tls_open_client(
-    cfg: const wing_tls::TlsBackendConfig&,
-    out: TlsConn&,
+    cfg:                       const wing_tls::TlsBackendConfig&,
+    out:                       TlsConn&,
+    allow_insecure_pure_goose: bool = false,
 ) -> wing_tls::TlsBackendStatus {
     out = TlsConn { .. };
     var ccfg = cfg;
     ccfg.is_server = false;
-    let ep, st = wing_tls::tls_endpoint_open(ccfg);
+    ccfg.kind = tls_harden_backend_kind(cfg.kind, allow_insecure_pure_goose);
+    var ep, st = wing_tls::tls_endpoint_open(ccfg);
+    if st != wing_tls::TlsBackendStatus.Ok {
+        return st;
+    }
+    if !allow_insecure_pure_goose && ep.active_kind == wing_tls::TlsBackendKind.PureGoose {
+        wing_tls::tls_endpoint_close(ep);
+        return wing_tls::TlsBackendStatus.Unavailable;
+    }
+    out = TlsConn { ep: ep, .. };
+    return wing_tls::TlsBackendStatus.Ok;
+}
+
+// Opens a server-role `TlsConn` from `cfg` without performing any I/O yet.
+// Defaults to fail-closed `SystemOnly` unless `allow_insecure_pure_goose` is true.
+fn tls_open_server(
+    cfg:                       const wing_tls::TlsBackendConfig&,
+    out:                       TlsConn&,
+    allow_insecure_pure_goose: bool = false,
+) -> wing_tls::TlsBackendStatus {
+    out = TlsConn { .. };
+    var scfg = cfg;
+    scfg.is_server = true;
+    scfg.kind = tls_harden_backend_kind(cfg.kind, allow_insecure_pure_goose);
+    var ep, st = wing_tls::tls_endpoint_open(scfg);
+    if st != wing_tls::TlsBackendStatus.Ok {
+        return st;
+    }
+    if !allow_insecure_pure_goose && ep.active_kind == wing_tls::TlsBackendKind.PureGoose {
+        wing_tls::tls_endpoint_close(ep);
+        return wing_tls::TlsBackendStatus.Unavailable;
+    }
+    out = TlsConn { ep: ep, .. };
+    return wing_tls::TlsBackendStatus.Ok;
+}
+
+// Opens a server-role `TlsConn` from a shared native OpenSSL/BoringSSL/AWS-LC `TlsServerCtx`.
+fn tls_open_from_server_ctx(
+    ctx: const wing_tls::TlsServerCtx&,
+    out: TlsConn&,
+) -> wing_tls::TlsBackendStatus {
+    out = TlsConn { .. };
+    let ep, st = wing_tls::tls_server_ctx_open_endpoint(ctx);
     if st != wing_tls::TlsBackendStatus.Ok {
         return st;
     }
@@ -95,15 +183,15 @@ fn tls_open_client(
     return wing_tls::TlsBackendStatus.Ok;
 }
 
-// Opens a server-role `TlsConn` from `cfg` without performing any I/O yet.
-fn tls_open_server(
-    cfg: const wing_tls::TlsBackendConfig&,
-    out: TlsConn&,
+// Opens a client-role `TlsConn` from a shared native OpenSSL/BoringSSL/AWS-LC `TlsClientCtx`.
+fn tls_open_from_client_ctx(
+    ctx:         const wing_tls::TlsClientCtx&,
+    server_name: const u8[:],
+    alpn_wire:   const u8[:],
+    out:         TlsConn&,
 ) -> wing_tls::TlsBackendStatus {
     out = TlsConn { .. };
-    var scfg = cfg;
-    scfg.is_server = true;
-    let ep, st = wing_tls::tls_endpoint_open(scfg);
+    let ep, st = wing_tls::tls_client_ctx_open_endpoint(ctx, server_name, alpn_wire);
     if st != wing_tls::TlsBackendStatus.Ok {
         return st;
     }
@@ -396,15 +484,16 @@ coro fn tls_handshake(
     return wing_tls::TlsBackendStatus.HandshakeError;
 }
 
-// Opens a TLS 1.3 client endpoint from `cfg` and completes the handshake over
-// `c`. Closes `out` automatically on handshake failure.
+// Opens a TLS 1.3 client endpoint from `cfg` (defaulting to fail-closed
+// `SystemOnly`) and completes the handshake over `c`. Closes `out` on failure.
 coro fn tls_client_handshake(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
-    cfg:        const wing_tls::TlsBackendConfig&,
-    out:        TlsConn&,
-    timeout_ms: u32,
+    c:                         seagull::Conn&<u32 in seagull::conns.items>,
+    cfg:                       const wing_tls::TlsBackendConfig&,
+    out:                       TlsConn&,
+    timeout_ms:                u32,
+    allow_insecure_pure_goose: bool = false,
 ) -> wing_tls::TlsBackendStatus resume seagull::Event {
-    let open_st = tls_open_client(cfg, out);
+    let open_st = tls_open_client(cfg, out, allow_insecure_pure_goose);
     if open_st != wing_tls::TlsBackendStatus.Ok {
         return open_st;
     }
@@ -415,20 +504,62 @@ coro fn tls_client_handshake(
     return st;
 }
 
-// Opens a TLS 1.3 server endpoint from `cfg` and completes the handshake over
-// `c`. Preserves `out` when paused at `NeedSniCredentials`; closes on failure.
+// Opens a TLS 1.3 server endpoint from `cfg` (defaulting to fail-closed
+// `SystemOnly`) and completes the handshake over `c`.
+// Preserves `out` when paused at `NeedSniCredentials`; closes on failure.
 coro fn tls_server_handshake(
-    c:          seagull::Conn&<u32 in seagull::conns.items>,
-    cfg:        const wing_tls::TlsBackendConfig&,
-    out:        TlsConn&,
-    timeout_ms: u32,
+    c:                         seagull::Conn&<u32 in seagull::conns.items>,
+    cfg:                       const wing_tls::TlsBackendConfig&,
+    out:                       TlsConn&,
+    timeout_ms:                u32,
+    allow_insecure_pure_goose: bool = false,
 ) -> wing_tls::TlsBackendStatus resume seagull::Event {
-    let open_st = tls_open_server(cfg, out);
+    let open_st = tls_open_server(cfg, out, allow_insecure_pure_goose);
     if open_st != wing_tls::TlsBackendStatus.Ok {
         return open_st;
     }
     let st = tls_handshake(c, out, timeout_ms);
     if st != wing_tls::TlsBackendStatus.Ok && st != wing_tls::TlsBackendStatus.NeedSniCredentials {
+        tls_close(out);
+    }
+    return st;
+}
+
+// Opens a client `TlsConn` from a shared native OpenSSL/BoringSSL/AWS-LC `TlsClientCtx`
+// and completes the TLS 1.3 handshake over `c`.
+coro fn tls_client_handshake_ctx(
+    c:           seagull::Conn&<u32 in seagull::conns.items>,
+    ctx:         const wing_tls::TlsClientCtx&,
+    server_name: const u8[:],
+    alpn_wire:   const u8[:],
+    out:         TlsConn&,
+    timeout_ms:  u32,
+) -> wing_tls::TlsBackendStatus resume seagull::Event {
+    let open_st = tls_open_from_client_ctx(ctx, server_name, alpn_wire, out);
+    if open_st != wing_tls::TlsBackendStatus.Ok {
+        return open_st;
+    }
+    let st = tls_handshake(c, out, timeout_ms);
+    if st != wing_tls::TlsBackendStatus.Ok {
+        tls_close(out);
+    }
+    return st;
+}
+
+// Opens a server `TlsConn` from a shared native OpenSSL/BoringSSL/AWS-LC `TlsServerCtx`
+// and completes the TLS 1.3 handshake over `c`.
+coro fn tls_server_handshake_ctx(
+    c:          seagull::Conn&<u32 in seagull::conns.items>,
+    ctx:        const wing_tls::TlsServerCtx&,
+    out:        TlsConn&,
+    timeout_ms: u32,
+) -> wing_tls::TlsBackendStatus resume seagull::Event {
+    let open_st = tls_open_from_server_ctx(ctx, out);
+    if open_st != wing_tls::TlsBackendStatus.Ok {
+        return open_st;
+    }
+    let st = tls_handshake(c, out, timeout_ms);
+    if st != wing_tls::TlsBackendStatus.Ok {
         tls_close(out);
     }
     return st;

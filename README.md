@@ -34,7 +34,7 @@ import seagull_wing.http3;  // namespace seagull_wing_http3
 |---|---|---|---|---|
 | `seagull_wing.http` | `seagull_wing_http` | `seagull.tcp` | `wing_base.spar` | Sans-I/O HTTP/1.1 & HTTP/2 (`h2c`, HPACK) + zero-copy `send_file_splice` static/image serving |
 | `seagull_wing.dns` | `seagull_wing_dns` | `seagull.udp` | `wing_base.dns` | Non-blocking DNS-over-UDP client/responder (`io_uring` UDP + `wing_dns` wire codec) |
-| `seagull_wing.tls` | `seagull_wing_tls` | `seagull.tcp` | `wing_base.tls` | Sans-I/O TLS 1.3 coroutine stream (`TlsConn`) over `seagull.tcp` (`PureGoose` or `SystemOpenSsl`) |
+| `seagull_wing.tls` | `seagull_wing_tls` | `seagull.tcp` | `wing_base.tls` | Sans-I/O TLS 1.3 coroutine stream (`TlsConn`) over `seagull.tcp` (**fail-closed `SystemOnly` default** — OpenSSL 3 / BoringSSL / AWS-LC via `WING_OPENSSL_LIB` & `WING_CRYPTO_LIB`; never falls back to `PureGoose` unless `allow_insecure_pure_goose = true`) |
 | `seagull_wing.quic` | `seagull_wing_quic` | `seagull.udp` | `wing_base.quic` | Full RFC 9000 encrypted QUIC v1 client/server endpoints over `seagull.udp` (`PBUF_RING` `RECVMSG`, `UDP_GRO`, ECN, BPF CID steering) |
 | `seagull_wing.http3` | `seagull_wing_http3` | `seagull.udp` | `wing_base.http3` | RFC 9114 HTTP/3 + QPACK (RFC 9204) layered on `seagull_wing.quic` |
 

@@ -1,8 +1,10 @@
 // Standalone live TLS 1.3 conformance server for `seagull_wing.tls` over
-// Seagull's `io_uring` reactor (PureGoose RFC 8446 TLS 1.3 + Ed25519 X.509).
+// Seagull's `io_uring` reactor. Uses fail-closed `SystemOnly` (shared native
+// OpenSSL / BoringSSL / AWS-LC `TlsServerCtx`) by default; pass
+// `--allow-insecure-pure-goose` only for explicit `PureGoose` comparison runs.
 //
 // Usage:
-//   ./tls_server [--port <N>] [--cert-out <path>] [--alpn <proto>]
+//   ./tls_server [--port <N>] [--cert-out <path>] [--alpn <proto>] [--allow-insecure-pure-goose]
 //
 // Defaults:
 //   --port 18443   (binds 127.0.0.1:<port>, SO_REUSEPORT disabled)
@@ -32,8 +34,10 @@ const B64_ALPHA: const u8[:] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // ---- Shared server configuration & listener ----
-var g_listen_fd: i32 = -1;
-var g_srv_cfg:   wing_tls::TlsBackendConfig = wing_tls::TlsBackendConfig { .. };
+var g_listen_fd:       i32                        = -1;
+var g_use_pure_goose:  bool                       = false;
+var g_srv_ctx:         wing_tls::TlsServerCtx     = wing_tls::TlsServerCtx { .. };
+var g_srv_cfg:         wing_tls::TlsBackendConfig = wing_tls::TlsBackendConfig { .. };
 
 // ---- Per-connection TLS state & scratch buffer (pooled, off coroutine frame) ----
 struct ConnState {
@@ -61,7 +65,12 @@ coro fn tls_conn_task(
     c:  seagull::Conn&<u32 in seagull::conns.items>,
     st: ConnState&<u32 in conn_states.items>,
 ) -> bool resume seagull::Event {
-    let hs_st = seagull_wing_tls::tls_server_handshake(c, g_srv_cfg, st.tls, HS_TIMEOUT_MS);
+    var hs_st = wing_tls::TlsBackendStatus.Error;
+    if g_use_pure_goose {
+        hs_st = seagull_wing_tls::tls_server_handshake(c, g_srv_cfg, st.tls, HS_TIMEOUT_MS, true);
+    } else {
+        hs_st = seagull_wing_tls::tls_server_handshake_ctx(c, g_srv_ctx, st.tls, HS_TIMEOUT_MS);
+    }
     if hs_st != wing_tls::TlsBackendStatus.Ok || !seagull_wing_tls::tls_is_established(st.tls) {
         seagull_wing_tls::tls_close(st.tls);
         return false;
@@ -267,11 +276,43 @@ fn encode_alpn_csv(csv: const u8[:], out: u8[..64]&) -> bool {
     return added;
 }
 
+fn encode_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
+    out.append("-----BEGIN ");
+    out.append(label);
+    out.append("-----\n");
+    var b64: u8[>..] = [];
+    wing_core::base64_encode(der, b64);
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(pos + 64, b64.len);
+        out.append(b64[pos..end]);
+        out.push('\n');
+        pos = end;
+    }
+    out.append("-----END ");
+    out.append(label);
+    out.append("-----\n");
+}
+
+fn build_ed25519_pkcs8_pem(seed: const u8[32]&, out_pem: u8[>..]&) -> bool {
+    out_pem.clear();
+    var der: u8[..64] = [];
+    guard der.try_append("\x30\x2E\x02\x01\x00\x30\x05\x06\x03\x2B\x65\x70\x04\x22\x04\x20") else {
+        return false;
+    }
+    guard der.try_append(seed[..]) else {
+        return false;
+    }
+    encode_pem_block("PRIVATE KEY", der[..], out_pem);
+    return true;
+}
+
 fn main() {
     var port: u16 = DEFAULT_PORT;
     var cert_out: u8[>..] = [];
     var alpn_wire: u8[..64] = [];
     var alpn_set = false;
+    g_use_pure_goose = false;
 
     let argv = args();
     var i: i64 = 1;
@@ -302,8 +343,13 @@ fn main() {
             i += 2;
             continue;
         }
+        if a == "--allow-insecure-pure-goose" {
+            g_use_pure_goose = true;
+            i += 1;
+            continue;
+        }
         if a == "--help" || a == "-h" {
-            print("Usage: tls_server [--port <N>] [--cert-out <path>] [--alpn <proto>]");
+            print("Usage: tls_server [--port <N>] [--cert-out <path>] [--alpn <proto>] [--allow-insecure-pure-goose]");
             return;
         }
         i += 1;
@@ -323,29 +369,54 @@ fn main() {
         return;
     }
 
+    var cert_pem: u8[>..] = [];
+    encode_pem_block("CERTIFICATE", cert_der[..], cert_pem);
+    var key_pem: u8[>..] = [];
+    if !build_ed25519_pkcs8_pem(srv_seed, key_pem) {
+        write_stderr("failed to build Ed25519 private key PEM\n");
+        return;
+    }
+
     if cert_out.len > 0 {
-        var pem: u8[>..] = [];
-        encode_cert_pem(cert_der[..], pem);
-        if !write_file(cert_out[..], pem[..]) {
+        if !write_file(cert_out[..], cert_pem[..]) {
             write_stderr("failed to write PEM certificate\n");
             return;
         }
     }
 
-    g_srv_cfg = wing_tls::TlsBackendConfig {
-        kind:                   wing_tls::TlsBackendKind.PureGoose,
-        is_server:              true,
-        priv_seed:              srv_seed,
-        enable_session_tickets: true,
-        ..
-    };
-    if !g_srv_cfg.cert_der.try_set(cert_der[..]) {
-        write_stderr("failed to configure server certificate\n");
-        return;
-    }
-    if !g_srv_cfg.alpn_wire.try_set(alpn_wire[..]) {
-        write_stderr("failed to configure server ALPN\n");
-        return;
+    if g_use_pure_goose {
+        g_srv_cfg = wing_tls::TlsBackendConfig {
+            kind:                   wing_tls::TlsBackendKind.PureGoose,
+            is_server:              true,
+            priv_seed:              srv_seed,
+            enable_session_tickets: true,
+            ..
+        };
+        if !g_srv_cfg.cert_der.try_set(cert_der[..]) || !g_srv_cfg.alpn_wire.try_set(alpn_wire[..]) {
+            write_stderr("failed to configure PureGoose server\n");
+            return;
+        }
+    } else {
+        var ctx_cfg = wing_tls::TlsServerCtxConfig {
+            min_version:            wing_tls::TlsMinVersion.Tls13,
+            enable_session_tickets: true,
+            ..
+        };
+        if !ctx_cfg.alpn_wire.try_set(alpn_wire[..]) {
+            write_stderr("failed to configure server ALPN\n");
+            return;
+        }
+        var ctx_st = wing_tls::TlsBackendStatus.Error;
+        g_srv_ctx, ctx_st = wing_tls::tls_server_ctx_create(ctx_cfg);
+        if ctx_st != wing_tls::TlsBackendStatus.Ok {
+            write_stderr("failed to create SystemOnly OpenSSL/BoringSSL server context\n");
+            return;
+        }
+        if wing_tls::tls_server_ctx_set_default_cert_pem(g_srv_ctx, cert_pem[..], key_pem[..]) != wing_tls::TlsBackendStatus.Ok {
+            write_stderr("failed to install server cert/key PEM on native TLS context\n");
+            wing_tls::tls_server_ctx_close(g_srv_ctx);
+            return;
+        }
     }
 
     let _ = seagull::block_shutdown_signals();
@@ -402,6 +473,9 @@ fn main() {
         seagull::task_release(k as u32);
     }
     seagull::close_sync(g_listen_fd);
+    if !g_use_pure_goose {
+        wing_tls::tls_server_ctx_close(g_srv_ctx);
+    }
     if sfd >= 0 { seagull::close_sync(sfd); }
     seagull::reactor_shutdown();
 }
