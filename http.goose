@@ -453,10 +453,105 @@ fn stage_h1_data_chunk(
     return tx_id, dlen as u32, take, true;
 }
 
+// Synchronously encodes an HTTP/1.1 response (head + body coalesced into ONE TX slab
+// when the body fits) directly into Goose-owned `tx_slice(tx_id)` — zero intermediate
+// stack buffer, zero FFI copy, and 1 SQE instead of 2 for typical responses.
+// Returns `(tx_id, total_wire_len, body_sent_len, ok)`.
+fn stage_h1_response_coalesced(
+    c: seagull::Conn&,
+    conn: wing_spar::H1Conn&,
+    status: const u8[:],
+    content_type: const u8[:],
+    body: const u8[:],
+) -> u16, u32, i64, bool {
+    var q = wing_spar::Quill { .. };
+    var sc: u8[..16384] = [];
+    wing_spar::quill_reset(q, sc);
+
+    guard quill_push_hdr(q, sc, ":status", status, true) else { return 0, 0, 0, false; }
+    if content_type.len > 0 {
+        guard quill_push_hdr(q, sc, "content-type", content_type, true) else { return 0, 0, 0, false; }
+    }
+    if body.len > 0 {
+        var cl_buf: u8[32] = [0; 32];
+        let cl_n = goose_core::fast_u64toa(body.len as u64, cl_buf[..]);
+        guard cl_n > 0 else { return 0, 0, 0, false; }
+        guard quill_push_hdr(q, sc, "content-length", cl_buf[..cl_n], true) else { return 0, 0, 0, false; }
+    }
+
+    let want_sz = 512 + body.len;
+    let raw_id = tx_take_for_size(c.ring, want_sz);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0, 0, 0, false;
+    }
+    let tx_id = raw_id as u16;
+    let out = seagull::tx_slice(tx_id);
+    let view = wing_spar::quill_view(q, "", sc[..]);
+    var dummy: i64 = 0;
+    let eff = wing_spar::h1_step(
+        conn,
+        wing_spar::Input.SendHead {
+            stream_id: wing_spar::H1_STREAM_ID,
+            view: view,
+            end_stream: body.len == 0,
+        },
+        dummy,
+        out,
+        seagull::now_ns(),
+    );
+    var h_len: i64 = 0;
+    let ok = match eff {
+        Send s => { h_len = s.data.len; true },
+        _ => false,
+    };
+    if !ok {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, 0, false;
+    }
+
+    // Coalesce entire body (or leading prefix) directly behind headers in the same TX slab!
+    var total_len: i64 = h_len;
+    var body_sent: i64 = 0;
+    if body.len > 0 && out.len - h_len >= body.len + 32 {
+        var dummy2: i64 = 0;
+        let eff2 = wing_spar::h1_step(
+            conn,
+            wing_spar::Input.SendData {
+                stream_id: wing_spar::H1_STREAM_ID,
+                data: body,
+                end_stream: true,
+            },
+            dummy2,
+            out[h_len..],
+            seagull::now_ns(),
+        );
+        var b_len: i64 = 0;
+        let ok2 = match eff2 {
+            Send s2 => { b_len = s2.data.len; h_len + b_len <= out.len },
+            _ => false,
+        };
+        if !ok2 {
+            seagull::tx_free(c.ring, tx_id);
+            return 0, 0, 0, false;
+        }
+        total_len = h_len + b_len;
+        body_sent = body.len;
+    }
+
+    if total_len == 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, body_sent, true;
+    }
+    seagull::conn_park_tx(c, tx_id);
+    return tx_id, total_len as u32, body_sent, true;
+}
+
 // ---- HTTP/1.1 Coroutine API ----
 
 // Builds response headers in a local Quill/QuillView, drives wing_spar::h1_step
-// with Input.SendHead + Input.SendData, and flushes Effect.Send over seagull_tcp.
+// with Input.SendHead + Input.SendData (coalesced into a single TX slab & SQE
+// whenever the body fits), and flushes Effect.Send over seagull_tcp.
 coro fn h1_send_response(
     c: seagull::Conn&,
     conn: wing_spar::H1Conn&,
@@ -465,12 +560,13 @@ coro fn h1_send_response(
     body: const u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
-    let h_tx, h_len, h_ok = stage_h1_response_head(c, conn, status, content_type, body.len);
+    let h_tx, h_len, body_sent, h_ok = stage_h1_response_coalesced(c, conn, status, content_type, body);
     if !h_ok {
         return false;
     }
     if h_len > 0 {
-        let h_flags: u8 = if body.len > 0 { seagull::SEND_F_MORE } else { 0 };
+        let more_body = body_sent < body.len;
+        let h_flags: u8 = if more_body { seagull::SEND_F_MORE } else { 0 };
         let sent = seagull_tcp::send_all(c, h_tx, h_len, h_flags, timeout_ms);
         seagull::conn_clear_tx(c);
         if !sent {
@@ -478,7 +574,7 @@ coro fn h1_send_response(
         }
     }
 
-    var off: i64 = 0;
+    var off: i64 = body_sent;
     while off < body.len {
         let d_tx, d_len, take, d_ok = stage_h1_data_chunk(c, conn, body, off);
         if !d_ok {
@@ -651,6 +747,109 @@ fn h1_step_rx_once(
     return rc;
 }
 
+// Zero-copy fast path: parses directly out of kernel PBUF_RING `rx_slice(rx_id, 0, n)`
+// when `rx_scratch` is empty (`rx_len == 0`), copying only unconsumed tail bytes (if any)
+// into `rx_scratch` before returning.
+fn h1_step_rx_direct(
+    c: seagull::Conn&,
+    h1: wing_spar::H1Conn&,
+    rx_id: u16,
+    n: u32,
+    rx_scratch: u8[:],
+    rx_len: i64&,
+    out_msg: H1Message&,
+    out_body: u8[:],
+    err_tx_id: u16&,
+    err_tx_len: u32&,
+) -> i32 {
+    let wire = seagull::rx_slice(rx_id, 0, n);
+    var pos: i64 = 0;
+    var err_out: u8[512] = [0; 512];
+    err_tx_id = 0;
+    err_tx_len = 0;
+
+    loop {
+        var consumed: i64 = 0;
+        let eff = wing_spar::h1_step(
+            h1,
+            wing_spar::Input.Bytes { data: wire[pos..], eof: false },
+            consumed,
+            err_out[..],
+            seagull::now_ns(),
+        );
+        pos += consumed;
+
+        var rc: i32 = STEP_ERROR;
+        match eff {
+            Deliver d => {
+                match d.ev {
+                    Headers h => {
+                        out_msg.status = h.head.status_code;
+                        out_msg.content_length = h.head.cl_val;
+                        out_msg.keep_alive = h1.keep_alive;
+                        copy_hdr_field_16(out_msg.method, h.head, wing_spar::KnownId.Method);
+                        copy_hdr_field_512(out_msg.path, h.head, wing_spar::KnownId.Path);
+                        copy_hdr_field_256(out_msg.host, h.head, wing_spar::KnownId.Host);
+                        copy_hdr_field_128(out_msg.content_type, h.head, wing_spar::KnownId.ContentType);
+                        rc = if h.end_stream { STEP_DONE } else { STEP_CONTINUE };
+                    },
+                    Data b => {
+                        if !append_bytes_to_slice(out_body, out_msg.body_len, b.chunk) {
+                            rc = STEP_ERROR;
+                        } else {
+                            rc = if b.end_stream { STEP_DONE } else { STEP_CONTINUE };
+                        }
+                    },
+                    Trailers _ => {
+                        rc = STEP_DONE;
+                    },
+                    _ => {
+                        rc = STEP_CONTINUE;
+                    },
+                }
+            },
+            Send s => {
+                if s.data.len > 0 {
+                    let tx_id, tx_len, ok = stage_slice_to_tx(c, s.data);
+                    if ok {
+                        err_tx_id = tx_id;
+                        err_tx_len = tx_len;
+                        rc = STEP_SEND;
+                    } else {
+                        rc = STEP_ERROR;
+                    }
+                } else {
+                    rc = STEP_ERROR;
+                }
+            },
+            NeedBytes _ => {
+                rc = if consumed > 0 { STEP_CONTINUE } else { STEP_NEED_BYTES };
+            },
+            Timer _ => {
+                rc = if consumed > 0 { STEP_CONTINUE } else { STEP_NEED_BYTES };
+            },
+            Close _ => {
+                rc = STEP_ERROR;
+            },
+        }
+
+        if rc == STEP_CONTINUE {
+            continue;
+        }
+        // Stash only unconsumed tail (if any, e.g. partial headers or pipelined next request).
+        let rem = wire.len - pos;
+        if rem > 0 {
+            if rem <= rx_scratch.len {
+                rx_scratch[..rem].copy_from(wire[pos..]);
+                rx_len = rem;
+            } else {
+                return STEP_ERROR;
+            }
+        }
+        return rc;
+    }
+}
+
 // Reads one complete HTTP/1.1 message (request for Role.Server, response for
 // Role.Client) over `c` using `wing_spar::h1_step`, preserving trailing keep-alive
 // bytes in `rx_scratch[..rx_len]`.
@@ -667,36 +866,38 @@ coro fn h1_read_message(
     var got_eof = false;
 
     loop {
-        var err_tx_id: u16 = 0;
-        var err_tx_len: u32 = 0;
-        let rc = h1_step_rx_once(
-            c, h1, rx_scratch, rx_len, got_eof, out_msg, out_body, err_tx_id, err_tx_len,
-        );
-        if rc == STEP_DONE {
-            return true;
-        }
-        if rc == STEP_CONTINUE {
-            continue;
-        }
-        if rc == STEP_SEND {
-            if err_tx_len > 0 {
-                let _ = seagull_tcp::send_all(c, err_tx_id, err_tx_len, 0, timeout_ms);
-                seagull::conn_clear_tx(c);
+        // Fast skip: if rx_scratch is empty and we haven't seen EOF, go straight to
+        // Wait.Recv and parse directly out of zero-copy rx_slice without invoking h1_step twice!
+        if rx_len > 0 || got_eof {
+            var err_tx_id: u16 = 0;
+            var err_tx_len: u32 = 0;
+            let rc = h1_step_rx_once(
+                c, h1, rx_scratch, rx_len, got_eof, out_msg, out_body, err_tx_id, err_tx_len,
+            );
+            if rc == STEP_DONE {
+                return true;
             }
-            // Complete error-then-close state machine transition.
-            var dummy_out: u8[16] = [0; 16];
-            var dummy_c: i64 = 0;
-            let _ = wing_spar::h1_step(h1, wing_spar::Input.Flush, dummy_c, dummy_out[..], seagull::now_ns());
-            return false;
-        }
-        if rc == STEP_ERROR {
-            return false;
+            if rc == STEP_CONTINUE {
+                continue;
+            }
+            if rc == STEP_SEND {
+                if err_tx_len > 0 {
+                    let _ = seagull_tcp::send_all(c, err_tx_id, err_tx_len, 0, timeout_ms);
+                    seagull::conn_clear_tx(c);
+                }
+                var dummy_out: u8[16] = [0; 16];
+                var dummy_c: i64 = 0;
+                let _ = wing_spar::h1_step(h1, wing_spar::Input.Flush, dummy_c, dummy_out[..], seagull::now_ns());
+                return false;
+            }
+            if rc == STEP_ERROR {
+                return false;
+            }
+            if got_eof {
+                return false;
+            }
         }
 
-        // STEP_NEED_BYTES
-        if got_eof {
-            return false;
-        }
         let space = rx_scratch.len - rx_len;
         if space <= 0 {
             return false;
@@ -712,6 +913,34 @@ coro fn h1_read_message(
         if !rok {
             got_eof = true;
             continue;
+        }
+
+        // Zero-copy direct parse when rx_scratch is empty (99.9% of keep-alive & short-lived requests).
+        if rx_len == 0 {
+            var d_tx: u16 = 0;
+            var d_len: u32 = 0;
+            let drc = h1_step_rx_direct(
+                c, h1, rx_id, n, rx_scratch, rx_len, out_msg, out_body, d_tx, d_len,
+            );
+            seagull::rx_recycle(c.ring, rx_id);
+            seagull::shard_metrics.rx_recycled += 1;
+            if drc == STEP_DONE {
+                return true;
+            }
+            if drc == STEP_NEED_BYTES {
+                continue;
+            }
+            if drc == STEP_SEND {
+                if d_len > 0 {
+                    let _ = seagull_tcp::send_all(c, d_tx, d_len, 0, timeout_ms);
+                    seagull::conn_clear_tx(c);
+                }
+                var dummy_out: u8[16] = [0; 16];
+                var dummy_c: i64 = 0;
+                let _ = wing_spar::h1_step(h1, wing_spar::Input.Flush, dummy_c, dummy_out[..], seagull::now_ns());
+                return false;
+            }
+            return false;
         }
 
         // Drain rx_id synchronously in chunks that fit into rx_scratch so even a

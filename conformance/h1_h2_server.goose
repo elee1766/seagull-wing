@@ -218,6 +218,27 @@ coro fn h1_send_head_only(
     return seagull_tcp::send_bytes(c, hdr_out[..hlen], 0, IO_TIMEOUT_MS);
 }
 
+// Stages headers + body into ONE TX slab when they fit (1 SQE instead of 2).
+fn stage_close_resp_single(c: seagull::Conn&, hdrs: const u8[:], body: const u8[:]) -> u16, u32, bool {
+    let total = hdrs.len + body.len;
+    let raw_id = seagull_tcp::tx_alloc_best(c.ring, total > 4096);
+    if raw_id < 0 {
+        return 0, 0, false;
+    }
+    let tx_id = raw_id as u16;
+    let dst = seagull::tx_slice(tx_id);
+    if total > dst.len {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, false;
+    }
+    dst[..hdrs.len].copy_from(hdrs);
+    if body.len > 0 {
+        dst[hdrs.len..total].copy_from(body);
+    }
+    seagull::conn_park_tx(c, tx_id);
+    return tx_id, total as u32, true;
+}
+
 coro fn h1_send_with_close(
     c: seagull::Conn&,
     hdr_out: u8[:],
@@ -230,6 +251,13 @@ coro fn h1_send_with_close(
     );
     if !hok || hlen <= 0 {
         return false;
+    }
+    // Single-SQE fast path when headers + body fit in one TX slab.
+    let tx_id, total_len, staged = stage_close_resp_single(c, hdr_out[..hlen], body);
+    if staged {
+        let ok = seagull_tcp::send_all(c, tx_id, total_len, 0, IO_TIMEOUT_MS);
+        seagull::conn_clear_tx(c);
+        return ok;
     }
     let flags: u8 = if body.len > 0 { seagull::SEND_F_MORE } else { 0 };
     let sent_h = seagull_tcp::send_bytes(c, hdr_out[..hlen], flags, IO_TIMEOUT_MS);
@@ -604,7 +632,8 @@ fn release_slot_frame(slot: u32) {
 
 fn on_accept(fd: i32, more: bool) {
     if fd >= 0 {
-        let _ = seagull::tcp_configure_accepted(fd);
+        // IORING_OP_ACCEPT already sets SOCK_NONBLOCK|SOCK_CLOEXEC and Linux inherits
+        // TCP_NODELAY from tcp_listen, avoiding 2 redundant syscalls per connection.
         if g_mode == MODE_H1 {
             let bidx, bok = alloc_h1_buf();
             if !bok {
