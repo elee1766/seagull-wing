@@ -11,7 +11,7 @@ import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../seagull-perf";
 import seagull.udp;
 import quic;
-import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
+import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.quic;
 import wing_base.http3;
 

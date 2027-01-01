@@ -16,7 +16,7 @@ import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../../seagull-perf";
 import seagull.udp;
-import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
+import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.quic;
 import wing_base.http3;
 import seagull_wing from "..";
@@ -28,6 +28,7 @@ const MAX_H3_CONNS:        i64 = 64;
 const MAX_PENDING_REQS:    i64 = 64;
 const MAX_REQ_BODY_BYTES:  i64 = 65536;
 const LARGE_BODY_BYTES:    i64 = 32768;
+const BLOB_BODY_BYTES:     i64 = 204800; // fits inside wing_quic QUIC_SRV_MAX_STREAM_TX_BUF (256 KiB)
 const IDLE_WAIT_MS:        u32 = 50;
 const MIN_TIMER_WAIT_MS:   u32 = 1;
 const MAX_TIMER_WAIT_MS:   u32 = 100;
@@ -114,6 +115,7 @@ struct PendingReq {
 var g_cert_pem:   u8[>..]                              = [];
 var g_key_pem:    u8[>..]                              = [];
 var g_large_body: u8[>..]                              = [];
+var g_blob_body:  u8[>..]                              = [];
 var g_srv:        seagull_wing_quic::QuicServerSocket   = seagull_wing_quic::QuicServerSocket { .. };
 var g_conns:      H3ConnSlot[>..]                      = [];
 var g_reqs:       PendingReq[>..]                      = [];
@@ -129,6 +131,10 @@ fn init_tables() {
     g_large_body.clear();
     for i in LARGE_BODY_BYTES {
         g_large_body.push('A' + ((i % 26) as u8));
+    }
+    g_blob_body.clear();
+    for i in BLOB_BODY_BYTES {
+        g_blob_body.push('a' + ((i % 26) as u8));
     }
 }
 
@@ -283,6 +289,15 @@ fn send_h3_route_response(
         append_content_length(resp_hdrs, g_large_body.len);
         let _ = seagull_wing_http3::h3_server_send_response(
             g_srv, h3, stream_id, 200, resp_hdrs, g_large_body[..], true,
+        );
+        return;
+    }
+
+    if method == "GET" && path == "/blob" {
+        let _ = wing_http::append_header(resp_hdrs, "content-type", "application/octet-stream");
+        append_content_length(resp_hdrs, g_blob_body.len);
+        let _ = seagull_wing_http3::h3_server_send_response(
+            g_srv, h3, stream_id, 200, resp_hdrs, g_blob_body[..], true,
         );
         return;
     }
@@ -572,6 +587,9 @@ fn main() {
 
     init_tables();
 
+    let _ = seagull::block_shutdown_signals();
+    let sfd = seagull::signalfd_create();
+
     let ok_init = seagull::reactor_init(seagull::ReactorConfig {
         sq_entries:          256,
         rx_count:            128,
@@ -585,12 +603,17 @@ fn main() {
         fixed_files_cap:     32,
         enable_latency_ring: true,
         enable_poll_ring:    false,
+        signal_fd:           sfd,
     });
     if !ok_init {
+        if sfd >= 0 { seagull::close_sync(sfd); }
         write_stderr("h3_server: failed to initialize seagull io_uring reactor\n");
         exit(1);
     }
-    defer seagull::reactor_shutdown();
+    defer {
+        if sfd >= 0 { seagull::close_sync(sfd); }
+        seagull::reactor_shutdown();
+    };
 
     var ok_srv = false;
     g_srv, ok_srv = seagull_wing_quic::server_open(
@@ -619,7 +642,7 @@ fn main() {
     write_stdout(ready_line[..]);
     flush_stdout();
 
-    while !g_srv_done {
+    while !g_srv_done && !seagull::reactor_should_stop() {
         let _ = seagull::reactor_poll_once(true, noop_accept, step_h3_server, noop_smp);
     }
 }

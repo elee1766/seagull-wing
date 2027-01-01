@@ -11,7 +11,7 @@ import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../../seagull-perf";
 import seagull.udp;
-import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
+import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.quic;
 import wing_base.http3;
 import seagull_wing from "..";
@@ -178,11 +178,31 @@ fn server_pump_events(h3_ready: bool&, active_cid: u64&, running: bool&) {
 }
 
 fn client_start_dial(srv_port: u16) -> u64 {
-    var tls_cfg = wing_tls::ClientHandshakeConfig {
+    // 1. Verify fail-closed SystemOnly: custom in-memory TrustStoreHandle requires PureGoose
+    //    in current goose-wing, so SystemOnly MUST refuse to downgrade and return false.
+    var rejected_cfg = wing_tls::ClientHandshakeConfig {
         trust_store:          g_trust,
         use_system_roots:     false,
         insecure_skip_verify: false,
         verify_mode:          wing_tls::QuicClientVerifyMode.VerifyTrustAndSan,
+        ..
+    };
+    assert(rejected_cfg.server_name.try_set("localhost"));
+    assert(rejected_cfg.alpn.try_set(seagull_wing_http3::H3_ALPN_WIRE));
+    let rej_cid, rej_ok = seagull_wing_quic::endpoint_dial(
+        g_cli,
+        seagull::addr_loopback_v4(srv_port),
+        seagull_wing_http3::H3_ALPN_WIRE,
+        rejected_cfg,
+        seagull::now_ns(),
+    );
+    assert(!rej_ok && rej_cid == 0);
+
+    // 2. Dial with SystemOnly OpenSSL 3.5 QUIC-TLS (self-signed loopback cert -> skip verify).
+    var tls_cfg = wing_tls::ClientHandshakeConfig {
+        use_system_roots:     false,
+        insecure_skip_verify: true,
+        verify_mode:          wing_tls::QuicClientVerifyMode.InsecureSkipVerify,
         ..
     };
     assert(tls_cfg.server_name.try_set("localhost"));
@@ -326,6 +346,14 @@ fn step_quic_h3(slot: u32, ev: seagull::Event) -> seagull::Wait, bool {
 }
 
 fn test_live_quic_h3_loopback() {
+    // Verify native system QUIC-TLS (OpenSSL 3.5+ / BoringSSL / AWS-LC) & EVP packet crypto
+    // are available and confirm fail-closed hardening upgrades PureGoose/Auto to SystemOnly.
+    assert(seagull_wing_quic::quic_system_crypto_available());
+    assert(seagull_wing_quic::quic_system_tls_available());
+    assert(seagull_wing_quic::quic_harden_backend_kind(wing_tls::TlsBackendKind.PureGoose, false) == wing_tls::TlsBackendKind.SystemOnly);
+    assert(seagull_wing_quic::quic_harden_backend_kind(wing_tls::TlsBackendKind.Auto, false) == wing_tls::TlsBackendKind.SystemOnly);
+    assert(seagull_wing_quic::quic_harden_backend_kind(wing_tls::TlsBackendKind.PureGoose, true) == wing_tls::TlsBackendKind.PureGoose);
+
     // Generate self-signed Ed25519 X.509 certificate for localhost / 127.0.0.1
     var seed: u8[32] = [0; 32];
     for i in 32 { seed[i] = (0x41 + i) as u8; }
@@ -423,7 +451,7 @@ fn test_live_quic_h3_loopback() {
     assert(g_srv_served_req && g_cli_got_resp);
     assert(seagull::tx_small_in_use(seagull::reactor.ring) == 0);
     assert(seagull::tx_large_in_use(seagull::reactor.ring) == 0);
-    print("  [ok] Encrypted QUIC v1 + TLS 1.3 handshake over io_uring UDP");
+    print("  [ok] Encrypted QUIC v1 + SystemOnly OpenSSL QUIC-TLS 1.3 & EVP crypto over io_uring UDP");
     print("  [ok] HTTP/3 QPACK GET /api/status -> 200 OK JSON over 1-RTT QUIC stream");
 }
 

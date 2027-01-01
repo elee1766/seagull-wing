@@ -11,7 +11,7 @@ import slot_pool;
 import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import seagull from "../../seagull-perf";
 import seagull.tcp;
-import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
+import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.spar;
 import seagull_wing from "..";
 import seagull_wing.http;

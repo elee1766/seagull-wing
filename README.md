@@ -14,7 +14,7 @@ import url from "Lemon4ksan/goose-url@v0.1.0";       // only needed for tls/quic
 import seagull from "elee1766/seagull@main";
 import seagull.tcp;                                  // for http / tls
 import seagull.udp;                                  // for dns / quic / http3
-import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
+import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.spar;
 import wing_base.dns;
 import wing_base.tls;
@@ -43,7 +43,7 @@ import seagull_wing.http3;  // namespace seagull_wing_http3
 Requires Goose `v2026.7+` and Linux `io_uring`:
 
 ```sh
-make fetch         # fetch remote elee1766/seagull@main + Lemon4ksan/goose-wing@v0.9.0
+make fetch         # fetch remote elee1766/seagull@main + Lemon4ksan/goose-wing@main
 make test-sandbox  # check + build all tests + run combined smoke test
 make test-host     # run live io_uring loopback tests (DNS, TLS 1.3, HTTP/1.1+2, QUIC+HTTP/3)
 ```

@@ -10,12 +10,55 @@ import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../seagull-perf";
 import seagull.udp;
-import wing_base from "Lemon4ksan/goose-wing@v0.9.0";
+import wing_base from "Lemon4ksan/goose-wing@main";
+import wing_base.tls;
 import wing_base.quic;
 
 const DEFAULT_TX_TIMEOUT_MS: u32 = 2000;
 const DEFAULT_MAX_TX_BURST:  u32 = 64;
 const MAX_DGRAM_BUF_BYTES:   u32 = 2048;
+
+// ---- System QUIC-TLS & Native EVP Crypto Policy (Fail-Closed Default) ----
+
+// Reports whether native EVP QUIC packet crypto (AES-GCM, AES-ECB, HKDF, RAND_bytes) is loaded.
+fn quic_system_crypto_available() -> bool {
+    return wing_tls::quic_crypto_native_available();
+}
+
+// Reports whether a native QUIC-TLS 1.3 backend (OpenSSL 3.5+, BoringSSL, AWS-LC) is loaded.
+fn quic_system_tls_available() -> bool {
+    return wing_tls::quic_tls_backend_available(wing_tls::TlsBackendKind.SystemOnly);
+}
+
+// Reports whether the loaded native crypto provider is operating in FIPS mode.
+fn quic_fips_active() -> bool {
+    return wing_tls::quic_crypto_fips_active();
+}
+
+// Enforces `SystemOnly` unless the caller explicitly opts into `PureGoose`.
+// Because `wing_quic`'s raw defaults use `PureGoose` and `Auto` can silently fall back
+// to software crypto, both are upgraded to `SystemOnly` when `allow_insecure_pure_goose` is false.
+fn quic_harden_backend_kind(
+    kind:                      wing_tls::TlsBackendKind,
+    allow_insecure_pure_goose: bool = false,
+) -> wing_tls::TlsBackendKind {
+    if allow_insecure_pure_goose {
+        return kind;
+    }
+    if kind == wing_tls::TlsBackendKind.PureGoose || kind == wing_tls::TlsBackendKind.Auto {
+        return wing_tls::TlsBackendKind.SystemOnly;
+    }
+    return kind;
+}
+
+// Returns a fail-closed `QuicEndpointConfig` defaulting to `SystemOnly` (OpenSSL 3.5+ /
+// BoringSSL / AWS-LC QUIC-TLS + EVP packet crypto, never silently falling back to `PureGoose`).
+fn quic_endpoint_config() -> wing_quic::QuicEndpointConfig {
+    return wing_quic::QuicEndpointConfig {
+        tls_backend: wing_tls::TlsBackendKind.SystemOnly,
+        ..
+    };
+}
 
 // ---- Address Conversion Helpers (seagull::Addr <-> wing_quic) ----
 
@@ -150,13 +193,16 @@ struct QuicServerSocket {
 }
 
 fn server_open(
-    addr:            seagull::Addr,
-    alpn_wire:       const u8[:],
-    reuseport:       bool = true,
-    max_conns:       i32  = 256,
-    idle_timeout_ms: u64  = 30000,
-    enable_retry:    bool = false,
+    addr:                      seagull::Addr,
+    alpn_wire:                 const u8[:],
+    reuseport:                 bool                     = true,
+    max_conns:                 i32                      = 256,
+    idle_timeout_ms:           u64                      = 30000,
+    enable_retry:              bool                     = false,
+    tls_backend:               wing_tls::TlsBackendKind = wing_tls::TlsBackendKind.SystemOnly,
+    allow_insecure_pure_goose: bool                     = false,
 ) -> QuicServerSocket, bool {
+    let eff_backend = quic_harden_backend_kind(tls_backend, allow_insecure_pure_goose);
     let fd = bind_quic_socket(addr, reuseport);
     guard fd >= 0 else { return QuicServerSocket { .. }, false; }
     let port_i = seagull::sock_local_port(fd);
@@ -164,7 +210,7 @@ fn server_open(
         seagull::close_sync(fd);
         return QuicServerSocket { .. }, false;
     }
-    let ep = wing_quic::quic_server_open(alpn_wire, max_conns, idle_timeout_ms, enable_retry);
+    let ep = wing_quic::quic_server_open(alpn_wire, max_conns, idle_timeout_ms, enable_retry, eff_backend);
     if ep.slot_idx < 0 || ep.generation == 0 {
         seagull::close_sync(fd);
         return QuicServerSocket { .. }, false;
@@ -336,10 +382,13 @@ struct QuicEndpointSocket {
 }
 
 fn endpoint_open(
-    addr:      seagull::Addr,
-    cfg:       const wing_quic::QuicEndpointConfig&,
-    reuseport: bool = false,
+    addr:                      seagull::Addr,
+    cfg:                       const wing_quic::QuicEndpointConfig&,
+    reuseport:                 bool = false,
+    allow_insecure_pure_goose: bool = false,
 ) -> QuicEndpointSocket, bool {
+    var eff_cfg = copy(cfg);
+    eff_cfg.tls_backend = quic_harden_backend_kind(cfg.tls_backend, allow_insecure_pure_goose);
     let fd = bind_quic_socket(addr, reuseport);
     guard fd >= 0 else { return QuicEndpointSocket { .. }, false; }
     let port_i = seagull::sock_local_port(fd);
@@ -347,7 +396,7 @@ fn endpoint_open(
         seagull::close_sync(fd);
         return QuicEndpointSocket { .. }, false;
     }
-    let ep, ok_ep = wing_quic::quic_endpoint_open(cfg);
+    let ep, ok_ep = wing_quic::quic_endpoint_open(eff_cfg);
     if !ok_ep {
         seagull::close_sync(fd);
         return QuicEndpointSocket { .. }, false;
