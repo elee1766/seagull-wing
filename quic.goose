@@ -17,6 +17,9 @@ import wing_base.quic;
 const DEFAULT_TX_TIMEOUT_MS: u32 = 2000;
 const DEFAULT_MAX_TX_BURST:  u32 = 64;
 const MAX_DGRAM_BUF_BYTES:   u32 = 2048;
+const GSO_MAX_SEGMENTS:      u32 = 32;
+const GSO_MAX_BATCH_BYTES:   i64 = 60000;
+const GSO_PKT_HEADROOM:      i64 = 1500;
 
 // ---- System QUIC-TLS & Native EVP Crypto Policy (Fail-Closed Default) ----
 
@@ -191,6 +194,48 @@ inline fn safe_now_ns(now_ns: u64) -> u64 {
     return if t > 0 { t } else { 1 };
 }
 
+// Fast binary equality check for coalescing consecutive QUIC packets to the same peer.
+inline fn wire_addr_eq(
+    a: const wing_quic::QuicWireAddr&,
+    b: const wing_quic::QuicWireAddr&,
+) -> bool {
+    if a.port != b.port || a.len != b.len {
+        return false;
+    }
+    for i in a.len {
+        if a.bytes[i] != b.bytes[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Non-yielding helper: moves `len` bytes from `src_off` to offset 0 inside `tx_slice(tx_id)`.
+fn tx_memmove_front(tx_id: u16, src_off: i64, len: i64) {
+    if src_off <= 0 || len <= 0 {
+        return;
+    }
+    let buf = seagull::tx_slice(tx_id);
+    if src_off + len > buf.len {
+        return;
+    }
+    for i in len {
+        buf[i] = buf[src_off + i];
+    }
+}
+
+// Allocates a large (64 KiB) TX slab for UDP GSO coalescing when enabled & available,
+// falling back cleanly to a small TX slab.
+fn alloc_quic_tx_slab(ring: u64, want_gso: bool) -> i32 {
+    if want_gso {
+        let large_id = seagull::tx_alloc(ring, true);
+        if large_id >= 0 {
+            return large_id;
+        }
+    }
+    return seagull::tx_alloc(ring, false);
+}
+
 // ---- QUIC-Ready UDP Socket Helpers ----
 
 // Binds a non-blocking QUIC-ready UDP socket (PKTINFO, ECN, PMTUDISC_PROBE, UDP_GRO).
@@ -206,11 +251,12 @@ fn attach_cid_filter(fd: i32, shard_count: u32, cid_byte_offset: u32 = 1) -> i32
 // ---- Multi-Client QUIC Server Socket (`wing_quic::QuicServerEndpoint` + `seagull_udp`) ----
 
 struct QuicServerSocket {
-    fd:         i32                           = -1,
-    fixed:      bool                          = false,
-    local_port: u16                           = 0,
-    ep:         wing_quic::QuicServerEndpoint = wing_quic::QuicServerEndpoint { .. },
-    rx_meta:    seagull::DgramMeta            = zero_dgram_meta(),
+    fd:           i32                           = -1,
+    fixed:        bool                          = false,
+    local_port:   u16                           = 0,
+    gso_disabled: bool                          = false,
+    ep:           wing_quic::QuicServerEndpoint = wing_quic::QuicServerEndpoint { .. },
+    rx_meta:      seagull::DgramMeta            = zero_dgram_meta(),
 }
 
 fn server_open(
@@ -288,16 +334,20 @@ fn server_feed_rx(
     return fed;
 }
 
-// Non-yielding helper: seals one outbound QUIC packet directly into Goose-owned `tx_slice(tx_id)`.
-fn poll_server_tx_into_slab(
+// Non-yielding helper: seals one outbound QUIC packet directly into `tx_slice(tx_id)[off..]`.
+fn poll_server_tx_at(
     ep:       wing_quic::QuicServerEndpoint&,
     ts:       u64,
     tx_id:    u16,
+    off:      i64,
     out_peer: wing_quic::QuicWireAddr&,
 ) -> i64 {
     let dst = seagull::tx_slice(tx_id);
+    if off < 0 || off >= dst.len {
+        return 0;
+    }
     var pkt_len: i64 = 0;
-    guard wing_quic::quic_server_poll_transmit_addr_into(ep, ts, dst, pkt_len, out_peer) else {
+    guard wing_quic::quic_server_poll_transmit_addr_into(ep, ts, dst[off..], pkt_len, out_peer) else {
         return 0;
     }
     return pkt_len;
@@ -327,7 +377,10 @@ coro fn server_recv_once(
 }
 
 // Polls ready outbound encrypted datagrams from `srv.ep` DIRECTLY into a registered
-// `tx_slice` (zero copy, binary `QuicWireAddr`) and transmits via `seagull_udp::send_dgram`.
+// TX slab (`tx_slice`, zero copy, binary `QuicWireAddr`), automatically coalescing
+// consecutive same-peer packets into Linux `UDP_SEGMENT` GSO bursts (up to 32 packets
+// per `io_uring` `SENDMSG` SQE), with automatic single-packet fallback if the kernel/NIC
+// rejects `UDP_SEGMENT`.
 coro fn server_flush_tx(
     srv:        QuicServerSocket&,
     now_ns:     u64,
@@ -335,32 +388,111 @@ coro fn server_flush_tx(
     timeout_ms: u32 = DEFAULT_TX_TIMEOUT_MS,
 ) -> u32 resume seagull::Event {
     let ring = seagull::reactor.ring;
-    let raw_tx = seagull::tx_alloc(ring, false);
+    let raw_tx = alloc_quic_tx_slab(ring, !srv.gso_disabled && max_pkts > 1);
     if raw_tx < 0 {
         seagull::shard_metrics.tx_alloc_fails += 1;
         return 0;
     }
     let tx_id = raw_tx as u16;
+    let cap_i64 = seagull::tx_capacity(ring, tx_id) as i64;
+    let max_batch_bytes = if cap_i64 < GSO_MAX_BATCH_BYTES { cap_i64 } else { GSO_MAX_BATCH_BYTES };
     let ts = safe_now_ns(now_ns);
-    var peer = wing_quic::QuicWireAddr { .. };
-    var sent_cnt: u32 = 0;
 
-    for _ in max_pkts {
-        let pkt_len = poll_server_tx_into_slab(srv.ep, ts, tx_id, peer);
-        if pkt_len <= 0 {
-            break;
+    var batch_peer = wing_quic::QuicWireAddr { .. };
+    var next_peer  = wing_quic::QuicWireAddr { .. };
+    var carry_peer = wing_quic::QuicWireAddr { .. };
+    var have_carry = false;
+    var carry_off: i64 = 0;
+    var carry_len: i64 = 0;
+    var sent_cnt:  u32 = 0;
+    var polled:    u32 = 0;
+
+    while polled < max_pkts || have_carry {
+        var batch_off:  i64 = 0;
+        var seg_size:   i64 = 0;
+        var batch_segs: u32 = 0;
+
+        if have_carry {
+            batch_peer = carry_peer;
+            batch_off = carry_len;
+            seg_size = carry_len;
+            batch_segs = 1;
+            have_carry = false;
+            carry_off = 0;
+            carry_len = 0;
+        } else {
+            let n0 = poll_server_tx_at(srv.ep, ts, tx_id, 0, batch_peer);
+            if n0 <= 0 {
+                break;
+            }
+            polled += 1;
+            batch_off = n0;
+            seg_size = n0;
+            batch_segs = 1;
         }
-        let dst, ok_dst = wire_addr_to_addr(peer);
-        if !ok_dst {
-            continue;
+
+        // Coalesce subsequent same-peer packets straight behind packet 0 for UDP_SEGMENT GSO.
+        if !srv.gso_disabled && seg_size > 0 && seg_size <= GSO_PKT_HEADROOM {
+            while polled < max_pkts && batch_segs < GSO_MAX_SEGMENTS &&
+                  batch_off + GSO_PKT_HEADROOM <= max_batch_bytes {
+                let n = poll_server_tx_at(srv.ep, ts, tx_id, batch_off, next_peer);
+                if n <= 0 {
+                    break;
+                }
+                polled += 1;
+                if wire_addr_eq(next_peer, batch_peer) && n == seg_size {
+                    batch_off += n;
+                    batch_segs += 1;
+                    continue;
+                }
+                if wire_addr_eq(next_peer, batch_peer) && n < seg_size {
+                    // Valid trailing final GSO segment (must be <= gso_size).
+                    batch_off += n;
+                    batch_segs += 1;
+                    break;
+                }
+                // Different peer or larger packet: keep safely parked at carry_off until batch sends.
+                have_carry = true;
+                carry_off = batch_off;
+                carry_len = n;
+                carry_peer = next_peer;
+                break;
+            }
         }
-        let ok_send = seagull_udp::send_dgram(
-            srv.fd, srv.fixed, tx_id, pkt_len as u32, dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
-        );
-        if ok_send {
-            sent_cnt += 1;
+
+        let dst, ok_dst = wire_addr_to_addr(batch_peer);
+        if ok_dst {
+            let gso_stride: u16 = if batch_segs > 1 { seg_size as u16 } else { 0 };
+            let ok_send = seagull_udp::send_dgram(
+                srv.fd, srv.fixed, tx_id, batch_off as u32, dst, seagull::OptIp.None, 0, gso_stride, 0, timeout_ms,
+            );
+            if ok_send {
+                sent_cnt += batch_segs;
+            } else if gso_stride > 0 {
+                // Fallback if interface/kernel rejects UDP_SEGMENT: replay segments individually.
+                srv.gso_disabled = true;
+                var seg_off: i64 = 0;
+                while seg_off < batch_off {
+                    let rem = batch_off - seg_off;
+                    let slen = if rem < seg_size { rem } else { seg_size };
+                    if seg_off > 0 {
+                        tx_memmove_front(tx_id, seg_off, slen);
+                    }
+                    if seagull_udp::send_dgram(
+                        srv.fd, srv.fixed, tx_id, slen as u32, dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
+                    ) {
+                        sent_cnt += 1;
+                    }
+                    seg_off += slen;
+                }
+            }
+        }
+
+        if have_carry {
+            tx_memmove_front(tx_id, carry_off, carry_len);
         }
     }
+
     seagull::tx_free(ring, tx_id);
     return sent_cnt;
 }
@@ -423,11 +555,12 @@ fn server_on_timeout(srv: QuicServerSocket&, now_ns: u64) {
 // ---- Bidirectional QUIC Endpoint Socket (`wing_quic::QuicEndpoint` + `seagull_udp`) ----
 
 struct QuicEndpointSocket {
-    fd:         i32                     = -1,
-    fixed:      bool                    = false,
-    local_port: u16                     = 0,
-    ep:         wing_quic::QuicEndpoint = wing_quic::QuicEndpoint { .. },
-    rx_meta:    seagull::DgramMeta      = zero_dgram_meta(),
+    fd:           i32                     = -1,
+    fixed:        bool                    = false,
+    local_port:   u16                     = 0,
+    gso_disabled: bool                    = false,
+    ep:           wing_quic::QuicEndpoint = wing_quic::QuicEndpoint { .. },
+    rx_meta:      seagull::DgramMeta      = zero_dgram_meta(),
 }
 
 fn endpoint_open(
@@ -517,16 +650,20 @@ fn endpoint_feed_rx(
     return fed;
 }
 
-// Non-yielding helper: seals one outbound QUIC packet directly into Goose-owned `tx_slice(tx_id)`.
-fn poll_endpoint_tx_into_slab(
+// Non-yielding helper: seals one outbound QUIC packet directly into `tx_slice(tx_id)[off..]`.
+fn poll_endpoint_tx_at(
     ep:       wing_quic::QuicEndpoint&,
     ts:       u64,
     tx_id:    u16,
+    off:      i64,
     out_peer: wing_quic::QuicWireAddr&,
 ) -> i64 {
     let dst = seagull::tx_slice(tx_id);
+    if off < 0 || off >= dst.len {
+        return 0;
+    }
     var pkt_len: i64 = 0;
-    guard wing_quic::quic_endpoint_poll_transmit_addr_into(ep, ts, dst, pkt_len, out_peer) else {
+    guard wing_quic::quic_endpoint_poll_transmit_addr_into(ep, ts, dst[off..], pkt_len, out_peer) else {
         return 0;
     }
     return pkt_len;
@@ -556,7 +693,10 @@ coro fn endpoint_recv_once(
 }
 
 // Polls ready outbound encrypted datagrams from `sock.ep` DIRECTLY into a registered
-// `tx_slice` (zero copy, binary `QuicWireAddr`) and transmits via `seagull_udp::send_dgram`.
+// TX slab (`tx_slice`, zero copy, binary `QuicWireAddr`), automatically coalescing
+// consecutive same-peer packets into Linux `UDP_SEGMENT` GSO bursts (up to 32 packets
+// per `io_uring` `SENDMSG` SQE), with automatic single-packet fallback if the kernel/NIC
+// rejects `UDP_SEGMENT`.
 coro fn endpoint_flush_tx(
     sock:       QuicEndpointSocket&,
     now_ns:     u64,
@@ -564,32 +704,107 @@ coro fn endpoint_flush_tx(
     timeout_ms: u32 = DEFAULT_TX_TIMEOUT_MS,
 ) -> u32 resume seagull::Event {
     let ring = seagull::reactor.ring;
-    let raw_tx = seagull::tx_alloc(ring, false);
+    let raw_tx = alloc_quic_tx_slab(ring, !sock.gso_disabled && max_pkts > 1);
     if raw_tx < 0 {
         seagull::shard_metrics.tx_alloc_fails += 1;
         return 0;
     }
     let tx_id = raw_tx as u16;
+    let cap_i64 = seagull::tx_capacity(ring, tx_id) as i64;
+    let max_batch_bytes = if cap_i64 < GSO_MAX_BATCH_BYTES { cap_i64 } else { GSO_MAX_BATCH_BYTES };
     let ts = safe_now_ns(now_ns);
-    var peer = wing_quic::QuicWireAddr { .. };
-    var sent_cnt: u32 = 0;
 
-    for _ in max_pkts {
-        let pkt_len = poll_endpoint_tx_into_slab(sock.ep, ts, tx_id, peer);
-        if pkt_len <= 0 {
-            break;
+    var batch_peer = wing_quic::QuicWireAddr { .. };
+    var next_peer  = wing_quic::QuicWireAddr { .. };
+    var carry_peer = wing_quic::QuicWireAddr { .. };
+    var have_carry = false;
+    var carry_off: i64 = 0;
+    var carry_len: i64 = 0;
+    var sent_cnt:  u32 = 0;
+    var polled:    u32 = 0;
+
+    while polled < max_pkts || have_carry {
+        var batch_off:  i64 = 0;
+        var seg_size:   i64 = 0;
+        var batch_segs: u32 = 0;
+
+        if have_carry {
+            batch_peer = carry_peer;
+            batch_off = carry_len;
+            seg_size = carry_len;
+            batch_segs = 1;
+            have_carry = false;
+            carry_off = 0;
+            carry_len = 0;
+        } else {
+            let n0 = poll_endpoint_tx_at(sock.ep, ts, tx_id, 0, batch_peer);
+            if n0 <= 0 {
+                break;
+            }
+            polled += 1;
+            batch_off = n0;
+            seg_size = n0;
+            batch_segs = 1;
         }
-        let dst, ok_dst = wire_addr_to_addr(peer);
-        if !ok_dst {
-            continue;
+
+        if !sock.gso_disabled && seg_size > 0 && seg_size <= GSO_PKT_HEADROOM {
+            while polled < max_pkts && batch_segs < GSO_MAX_SEGMENTS &&
+                  batch_off + GSO_PKT_HEADROOM <= max_batch_bytes {
+                let n = poll_endpoint_tx_at(sock.ep, ts, tx_id, batch_off, next_peer);
+                if n <= 0 {
+                    break;
+                }
+                polled += 1;
+                if wire_addr_eq(next_peer, batch_peer) && n == seg_size {
+                    batch_off += n;
+                    batch_segs += 1;
+                    continue;
+                }
+                if wire_addr_eq(next_peer, batch_peer) && n < seg_size {
+                    batch_off += n;
+                    batch_segs += 1;
+                    break;
+                }
+                have_carry = true;
+                carry_off = batch_off;
+                carry_len = n;
+                carry_peer = next_peer;
+                break;
+            }
         }
-        let ok_send = seagull_udp::send_dgram(
-            sock.fd, sock.fixed, tx_id, pkt_len as u32, dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
-        );
-        if ok_send {
-            sent_cnt += 1;
+
+        let dst, ok_dst = wire_addr_to_addr(batch_peer);
+        if ok_dst {
+            let gso_stride: u16 = if batch_segs > 1 { seg_size as u16 } else { 0 };
+            let ok_send = seagull_udp::send_dgram(
+                sock.fd, sock.fixed, tx_id, batch_off as u32, dst, seagull::OptIp.None, 0, gso_stride, 0, timeout_ms,
+            );
+            if ok_send {
+                sent_cnt += batch_segs;
+            } else if gso_stride > 0 {
+                sock.gso_disabled = true;
+                var seg_off: i64 = 0;
+                while seg_off < batch_off {
+                    let rem = batch_off - seg_off;
+                    let slen = if rem < seg_size { rem } else { seg_size };
+                    if seg_off > 0 {
+                        tx_memmove_front(tx_id, seg_off, slen);
+                    }
+                    if seagull_udp::send_dgram(
+                        sock.fd, sock.fixed, tx_id, slen as u32, dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
+                    ) {
+                        sent_cnt += 1;
+                    }
+                    seg_off += slen;
+                }
+            }
+        }
+
+        if have_carry {
+            tx_memmove_front(tx_id, carry_off, carry_len);
         }
     }
+
     seagull::tx_free(ring, tx_id);
     return sent_cnt;
 }

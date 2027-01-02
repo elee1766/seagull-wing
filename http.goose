@@ -1104,7 +1104,7 @@ coro fn h1_client_roundtrip(
         off += take;
     }
 
-    // Read response into local rx_buf (never sliced across a yield).
+    // Read response into local rx_buf (zero-copy direct parse from rx_slice when rx_len == 0).
     var rx_buf: u8[8192] = [0; 8192];
     var rx_len: i64 = 0;
     var resp = H1Message { .. };
@@ -1113,26 +1113,28 @@ coro fn h1_client_roundtrip(
     var ok = false;
 
     loop {
-        var err_tx_id: u16 = 0;
-        var err_tx_len: u32 = 0;
-        let rc = h1_step_rx_once(
-            c, h1, rx_buf[..], rx_len, got_eof, resp, out_body, err_tx_id, err_tx_len,
-        );
-        if rc == STEP_DONE {
-            ok = true;
-            break;
-        }
-        if rc == STEP_CONTINUE {
-            continue;
-        }
-        if rc == STEP_SEND {
-            if err_tx_len > 0 {
-                seagull::conn_clear_tx(c);
+        if rx_len > 0 || got_eof {
+            var err_tx_id: u16 = 0;
+            var err_tx_len: u32 = 0;
+            let rc = h1_step_rx_once(
+                c, h1, rx_buf[..], rx_len, got_eof, resp, out_body, err_tx_id, err_tx_len,
+            );
+            if rc == STEP_DONE {
+                ok = true;
+                break;
             }
-            break;
-        }
-        if rc == STEP_ERROR || got_eof {
-            break;
+            if rc == STEP_CONTINUE {
+                continue;
+            }
+            if rc == STEP_SEND {
+                if err_tx_len > 0 {
+                    seagull::conn_clear_tx(c);
+                }
+                break;
+            }
+            if rc == STEP_ERROR || got_eof {
+                break;
+            }
         }
 
         var rf = seagull_tcp::recv_chunk { c, timeout_ms };
@@ -1146,6 +1148,27 @@ coro fn h1_client_roundtrip(
         if !rok {
             got_eof = true;
             continue;
+        }
+
+        if rx_len == 0 {
+            var d_tx: u16 = 0;
+            var d_len: u32 = 0;
+            let drc = h1_step_rx_direct(
+                c, h1, rx_id, n, rx_buf[..], rx_len, resp, out_body, d_tx, d_len,
+            );
+            seagull::rx_recycle(c.ring, rx_id);
+            seagull::shard_metrics.rx_recycled += 1;
+            if drc == STEP_DONE {
+                ok = true;
+                break;
+            }
+            if drc == STEP_NEED_BYTES {
+                continue;
+            }
+            if drc == STEP_SEND && d_len > 0 {
+                seagull::conn_clear_tx(c);
+            }
+            break;
         }
 
         var rx_off: u32 = 0;
@@ -1203,7 +1226,7 @@ coro fn h1_client_roundtrip(
     return ok;
 }
 
-// ---- HTTP/2 (h2c) Coroutine API ----
+// ---- HTTP/2 (h2c) Coroutine API (direct zero-copy RX/TX slabs) ----
 
 fn h2_encode_flush_once(h2: wing_spar::H2Conn&, tx_buf: u8[:]) -> i32, i64 {
     var dummy: i64 = 0;
@@ -1218,18 +1241,38 @@ fn h2_encode_flush_once(h2: wing_spar::H2Conn&, tx_buf: u8[:]) -> i32, i64 {
     return STEP_ERROR, 0;
 }
 
-// Flushes pending HTTP/2 control output (client preface, initial SETTINGS, WINDOW_UPDATE).
+// Non-yielding helper: encodes pending H2 control frames directly into a TX slab (`tx_slice`).
+fn stage_h2_flush_tx(c: seagull::Conn&, h2: wing_spar::H2Conn&) -> i32, u16, u32 {
+    let raw_id = tx_take_for_size(c.ring, 512);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return STEP_ERROR, 0, 0;
+    }
+    let tx_id = raw_id as u16;
+    let rc, n = h2_encode_flush_once(h2, seagull::tx_slice(tx_id));
+    if rc == STEP_SEND && n > 0 {
+        seagull::conn_park_tx(c, tx_id);
+        return STEP_SEND, tx_id, n as u32;
+    }
+    seagull::tx_free(c.ring, tx_id);
+    return rc, 0, 0;
+}
+
+// Flushes pending HTTP/2 control output (client preface, initial SETTINGS, WINDOW_UPDATE)
+// directly from Goose-owned TX slabs (zero intermediate `tx_buf` copy).
 coro fn h2_flush(
     c: seagull::Conn&,
     h2: wing_spar::H2Conn&,
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
+    let _ = tx_buf;
     loop {
-        let rc, n = h2_encode_flush_once(h2, tx_buf);
+        let rc, tx_id, n = stage_h2_flush_tx(c, h2);
         if rc == STEP_SEND {
             if n > 0 {
-                let ok = seagull_tcp::send_bytes(c, tx_buf[..n], 0, timeout_ms);
+                let ok = seagull_tcp::send_all(c, tx_id, n, 0, timeout_ms);
+                seagull::conn_clear_tx(c);
                 if !ok { return false; }
             }
             continue;
@@ -1365,7 +1408,174 @@ fn h2_encode_data_step(
     return STEP_ERROR, 0, 0;
 }
 
-// Attempts to send HTTP/2 DATA frame(s) for `stream_id` starting at `start_off`.
+// Non-yielding zero-copy helper: encodes H2 DATA frame directly into a TX slab (`tx_slice`).
+fn stage_h2_data_tx(
+    c: seagull::Conn&,
+    h2: wing_spar::H2Conn&,
+    stream_id: u32,
+    data: const u8[:],
+    end_stream: bool,
+) -> i32, u16, u32, i64 {
+    let raw_id = tx_take_for_size(c.ring, data.len + 16);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return STEP_ERROR, 0, 0, 0;
+    }
+    let tx_id = raw_id as u16;
+    let rc, n, consumed = h2_encode_data_step(h2, stream_id, data, end_stream, seagull::tx_slice(tx_id));
+    if rc == STEP_SEND && n > 0 {
+        seagull::conn_park_tx(c, tx_id);
+        return STEP_SEND, tx_id, n as u32, consumed;
+    }
+    seagull::tx_free(c.ring, tx_id);
+    return rc, 0, 0, consumed;
+}
+
+// Non-yielding zero-copy helper: encodes H2 request HEADERS (+ coalesced DATA frame when it
+// fits in the same TX slab) directly into `tx_slice`. Returns `(tx_id, wire_len, body_sent, ok)`.
+fn stage_h2_request_tx(
+    c: seagull::Conn&,
+    h2: wing_spar::H2Conn&,
+    stream_id: u32,
+    method: const u8[:],
+    authority: const u8[:],
+    path: const u8[:],
+    content_type: const u8[:],
+    body: const u8[:],
+) -> u16, u32, i64, bool {
+    let end_head = body.len == 0;
+    let raw_id = tx_take_for_size(c.ring, 512 + body.len);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0, 0, 0, false;
+    }
+    let tx_id = raw_id as u16;
+    let out = seagull::tx_slice(tx_id);
+    let h_len, ok_h = h2_encode_request_head(
+        h2, stream_id, method, authority, path, content_type, body.len, end_head, out,
+    );
+    if !ok_h {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, 0, false;
+    }
+    var total_len = h_len;
+    var body_sent: i64 = 0;
+    if !end_head && out.len - h_len >= body.len + 16 {
+        let drc, dn, consumed = h2_encode_data_step(h2, stream_id, body, true, out[h_len..]);
+        if drc == STEP_SEND && dn > 0 {
+            total_len = h_len + dn;
+            body_sent = consumed;
+        }
+    }
+    if total_len == 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, body_sent, true;
+    }
+    seagull::conn_park_tx(c, tx_id);
+    return tx_id, total_len as u32, body_sent, true;
+}
+
+// Non-yielding zero-copy helper: encodes H2 response HEADERS (+ coalesced DATA frame when it
+// fits in the same TX slab) directly into `tx_slice`. Returns `(tx_id, wire_len, body_sent, ok)`.
+fn stage_h2_response_tx(
+    c: seagull::Conn&,
+    h2: wing_spar::H2Conn&,
+    stream_id: u32,
+    status: const u8[:],
+    content_type: const u8[:],
+    body: const u8[:],
+) -> u16, u32, i64, bool {
+    let end_head = body.len == 0;
+    let raw_id = tx_take_for_size(c.ring, 512 + body.len);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0, 0, 0, false;
+    }
+    let tx_id = raw_id as u16;
+    let out = seagull::tx_slice(tx_id);
+    let h_len, ok_h = h2_encode_response_head(
+        h2, stream_id, status, content_type, body.len, end_head, out,
+    );
+    if !ok_h {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, 0, false;
+    }
+    var total_len = h_len;
+    var body_sent: i64 = 0;
+    if !end_head && out.len - h_len >= body.len + 16 {
+        let drc, dn, consumed = h2_encode_data_step(h2, stream_id, body, true, out[h_len..]);
+        if drc == STEP_SEND && dn > 0 {
+            total_len = h_len + dn;
+            body_sent = consumed;
+        }
+    }
+    if total_len == 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, body_sent, true;
+    }
+    seagull::conn_park_tx(c, tx_id);
+    return tx_id, total_len as u32, body_sent, true;
+}
+
+// Non-yielding zero-copy helper: encodes H2 response HEADERS only directly into `tx_slice`.
+fn stage_h2_response_head_tx(
+    c: seagull::Conn&,
+    h2: wing_spar::H2Conn&,
+    stream_id: u32,
+    status: const u8[:],
+    content_type: const u8[:],
+    content_len: i64,
+    end_stream: bool,
+) -> u16, u32, bool {
+    let raw_id = tx_take_for_size(c.ring, 512);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0, 0, false;
+    }
+    let tx_id = raw_id as u16;
+    let h_len, ok = h2_encode_response_head(
+        h2, stream_id, status, content_type, content_len, end_stream, seagull::tx_slice(tx_id),
+    );
+    if !ok {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, false;
+    }
+    if h_len == 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, true;
+    }
+    seagull::conn_park_tx(c, tx_id);
+    return tx_id, h_len as u32, true;
+}
+
+// Non-yielding zero-copy helper: encodes H2 GOAWAY directly into `tx_slice`.
+fn stage_h2_goaway_tx(
+    c: seagull::Conn&,
+    h2: wing_spar::H2Conn&,
+    last_stream_id: u32,
+    code: u32,
+) -> u16, u32, bool {
+    let raw_id = tx_take_for_size(c.ring, 128);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0, 0, false;
+    }
+    let tx_id = raw_id as u16;
+    let n, ok = h2_encode_goaway(h2, last_stream_id, code, seagull::tx_slice(tx_id));
+    if !ok {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, false;
+    }
+    if n == 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return 0, 0, true;
+    }
+    seagull::conn_park_tx(c, tx_id);
+    return tx_id, n as u32, true;
+}
+
+// Attempts to send HTTP/2 DATA frame(s) for `stream_id` starting at `start_off`,
+// encoding directly into Goose-owned TX slabs (zero intermediate `tx_buf` copy).
 // Returns the new byte offset (`>= 0`, where `== data.len` means complete and
 // `< data.len` means blocked by peer flow-control window), or `-1` on error.
 coro fn h2_try_send_data(
@@ -1378,10 +1588,11 @@ coro fn h2_try_send_data(
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> i64 resume seagull::Event {
+    let _ = tx_buf;
     var off = start_off;
     loop {
-        let rc, n, consumed = h2_encode_data_step(
-            h2, stream_id, data[off..], end_stream, tx_buf,
+        let rc, tx_id, n, consumed = stage_h2_data_tx(
+            c, h2, stream_id, data[off..], end_stream,
         );
         if rc == STEP_NEED_BYTES {
             return off;
@@ -1392,7 +1603,8 @@ coro fn h2_try_send_data(
         let more = off + consumed < data.len;
         let flags: u8 = if more { seagull::SEND_F_MORE } else { 0 };
         if n > 0 {
-            let ok = seagull_tcp::send_bytes(c, tx_buf[..n], flags, timeout_ms);
+            let ok = seagull_tcp::send_all(c, tx_id, n, flags, timeout_ms);
+            seagull::conn_clear_tx(c);
             if !ok { return -1; }
         }
         off += consumed;
@@ -1520,7 +1732,8 @@ coro fn h2_send_data(
     return sent == data.len;
 }
 
-// Sends an HTTP/2 request (HEADERS + optional DATA) on `stream_id`.
+// Sends an HTTP/2 request (HEADERS + optional DATA, coalesced into 1 TX slab / 1 SQE
+// when the body fits) on `stream_id` directly from Goose-owned TX slabs.
 // Automatically prepends the RFC 9113 client connection preface + SETTINGS on the first call.
 coro fn h2_send_request(
     c: seagull::Conn&,
@@ -1534,25 +1747,28 @@ coro fn h2_send_request(
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
-    let end_head = body.len == 0;
-    let n, ok = h2_encode_request_head(
-        h2, stream_id, method, authority, path, content_type, body.len, end_head, tx_buf,
+    let tx_id, n, body_sent, ok = stage_h2_request_tx(
+        c, h2, stream_id, method, authority, path, content_type, body,
     );
     if !ok {
         return false;
     }
-    let flags: u8 = if !end_head { seagull::SEND_F_MORE } else { 0 };
+    let more_body = body_sent < body.len;
+    let flags: u8 = if more_body { seagull::SEND_F_MORE } else { 0 };
     if n > 0 {
-        let sent = seagull_tcp::send_bytes(c, tx_buf[..n], flags, timeout_ms);
+        let sent = seagull_tcp::send_all(c, tx_id, n, flags, timeout_ms);
+        seagull::conn_clear_tx(c);
         if !sent { return false; }
     }
-    if !end_head {
-        return h2_send_data(c, h2, stream_id, body, true, tx_buf, timeout_ms);
+    if more_body {
+        let sent_end = h2_try_send_data(c, h2, stream_id, body, body_sent, true, tx_buf, timeout_ms);
+        return sent_end == body.len;
     }
     return true;
 }
 
-// Sends HTTP/2 response HEADERS on `stream_id` (set `end_stream = false` to stream DATA later).
+// Sends HTTP/2 response HEADERS on `stream_id` directly from a Goose-owned TX slab
+// (set `end_stream = false` to stream DATA later).
 coro fn h2_send_response_head(
     c: seagull::Conn&,
     h2: wing_spar::H2Conn&,
@@ -1564,19 +1780,23 @@ coro fn h2_send_response_head(
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
-    let n, ok = h2_encode_response_head(
-        h2, stream_id, status, content_type, content_len, end_stream, tx_buf,
+    let _ = tx_buf;
+    let tx_id, n, ok = stage_h2_response_head_tx(
+        c, h2, stream_id, status, content_type, content_len, end_stream,
     );
     if !ok {
         return false;
     }
     if n > 0 {
-        return seagull_tcp::send_bytes(c, tx_buf[..n], 0, timeout_ms);
+        let sent = seagull_tcp::send_all(c, tx_id, n, 0, timeout_ms);
+        seagull::conn_clear_tx(c);
+        return sent;
     }
     return true;
 }
 
-// Sends a complete HTTP/2 response (HEADERS + optional DATA) on `stream_id`.
+// Sends a complete HTTP/2 response (HEADERS + optional DATA, coalesced into 1 TX slab / 1 SQE
+// when the body fits) on `stream_id` directly from Goose-owned TX slabs.
 coro fn h2_send_response(
     c: seagull::Conn&,
     h2: wing_spar::H2Conn&,
@@ -1587,20 +1807,22 @@ coro fn h2_send_response(
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
-    let end_head = body.len == 0;
-    let n, ok = h2_encode_response_head(
-        h2, stream_id, status, content_type, body.len, end_head, tx_buf,
+    let tx_id, n, body_sent, ok = stage_h2_response_tx(
+        c, h2, stream_id, status, content_type, body,
     );
     if !ok {
         return false;
     }
-    let flags: u8 = if !end_head { seagull::SEND_F_MORE } else { 0 };
+    let more_body = body_sent < body.len;
+    let flags: u8 = if more_body { seagull::SEND_F_MORE } else { 0 };
     if n > 0 {
-        let sent = seagull_tcp::send_bytes(c, tx_buf[..n], flags, timeout_ms);
+        let sent = seagull_tcp::send_all(c, tx_id, n, flags, timeout_ms);
+        seagull::conn_clear_tx(c);
         if !sent { return false; }
     }
-    if !end_head {
-        return h2_send_data(c, h2, stream_id, body, true, tx_buf, timeout_ms);
+    if more_body {
+        let sent_end = h2_try_send_data(c, h2, stream_id, body, body_sent, true, tx_buf, timeout_ms);
+        return sent_end == body.len;
     }
     return true;
 }
@@ -1621,7 +1843,7 @@ fn h2_encode_goaway(h2: wing_spar::H2Conn&, last_stream_id: u32, code: u32, tx_b
     return 0, false;
 }
 
-// Sends an HTTP/2 GOAWAY frame over `c`.
+// Sends an HTTP/2 GOAWAY frame over `c` directly from a Goose-owned TX slab.
 coro fn h2_send_goaway(
     c: seagull::Conn&,
     h2: wing_spar::H2Conn&,
@@ -1630,12 +1852,15 @@ coro fn h2_send_goaway(
     tx_buf: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
-    let n, ok = h2_encode_goaway(h2, last_stream_id, code, tx_buf);
+    let _ = tx_buf;
+    let tx_id, n, ok = stage_h2_goaway_tx(c, h2, last_stream_id, code);
     if !ok {
         return false;
     }
     if n > 0 {
-        return seagull_tcp::send_bytes(c, tx_buf[..n], 0, timeout_ms);
+        let sent = seagull_tcp::send_all(c, tx_id, n, 0, timeout_ms);
+        seagull::conn_clear_tx(c);
+        return sent;
     }
     return true;
 }
@@ -1750,11 +1975,142 @@ fn h2_needs_window_update(h2: const wing_spar::H2Conn&) -> bool {
     return false;
 }
 
+// Zero-copy fast path: decodes HTTP/2 frames directly out of kernel PBUF_RING
+// `rx_slice(rx_id, 0, n)` when `rx_buf` is empty (`rx_len == 0`), copying only
+// unconsumed tail bytes (if any) into `rx_buf` and staging any control reply
+// directly into a TX slab (`out_tx_id`, `out_tx_len`).
+fn h2_step_rx_direct(
+    c: seagull::Conn&,
+    h2: wing_spar::H2Conn&,
+    rx_id: u16,
+    n: u32,
+    rx_buf: u8[:],
+    rx_len: i64&,
+    out_ev: H2Event&,
+    out_data: u8[:],
+    wake_on_control: bool,
+    out_tx_id: u16&,
+    out_tx_len: u32&,
+) -> i32 {
+    let wire = seagull::rx_slice(rx_id, 0, n);
+    var pos: i64 = 0;
+    var ctrl_out: u8[1024] = [0; 1024];
+    out_tx_id = 0;
+    out_tx_len = 0;
+
+    loop {
+        h2_event_reset(out_ev);
+        var consumed: i64 = 0;
+        let eff = wing_spar::h2_step(
+            h2,
+            wing_spar::Input.Bytes { data: wire[pos..], eof: false },
+            consumed,
+            ctrl_out[..],
+            seagull::now_ns(),
+        );
+        pos += consumed;
+
+        var rc: i32 = STEP_ERROR;
+        match eff {
+            Deliver d => {
+                match d.ev {
+                    Headers h => {
+                        out_ev.kind = H2EventKind.Headers;
+                        out_ev.stream_id = h.stream_id;
+                        out_ev.end_stream = h.end_stream;
+                        out_ev.status = h.head.status_code;
+                        out_ev.content_length = h.head.cl_val;
+                        copy_hdr_field_16(out_ev.method, h.head, wing_spar::KnownId.Method);
+                        copy_hdr_field_512(out_ev.path, h.head, wing_spar::KnownId.Path);
+                        copy_hdr_field_256(out_ev.authority, h.head, wing_spar::KnownId.Authority);
+                        copy_hdr_field_128(out_ev.content_type, h.head, wing_spar::KnownId.ContentType);
+                        rc = STEP_DELIVER;
+                    },
+                    Data b => {
+                        out_ev.kind = H2EventKind.Data;
+                        out_ev.stream_id = b.stream_id;
+                        out_ev.end_stream = b.end_stream;
+                        if b.chunk.len > out_data.len {
+                            rc = STEP_ERROR;
+                        } else {
+                            if b.chunk.len > 0 {
+                                out_data[..b.chunk.len].copy_from(b.chunk);
+                            }
+                            out_ev.data_len = b.chunk.len;
+                            rc = STEP_DELIVER;
+                        }
+                    },
+                    Trailers t => {
+                        out_ev.kind = H2EventKind.Trailers;
+                        out_ev.stream_id = t.stream_id;
+                        out_ev.end_stream = true;
+                        rc = STEP_DELIVER;
+                    },
+                    StreamReset r => {
+                        out_ev.kind = H2EventKind.StreamReset;
+                        out_ev.stream_id = r.stream_id;
+                        out_ev.error_code = r.code;
+                        rc = STEP_DELIVER;
+                    },
+                    GoAway g => {
+                        out_ev.kind = H2EventKind.GoAway;
+                        out_ev.last_stream_id = g.last_stream_id;
+                        out_ev.error_code = g.code;
+                        rc = STEP_DELIVER;
+                    },
+                }
+            },
+            Send s => {
+                if s.data.len > 0 {
+                    let tx_id, tx_len, ok = stage_slice_to_tx(c, s.data);
+                    if ok {
+                        out_tx_id = tx_id;
+                        out_tx_len = tx_len;
+                        rc = STEP_SEND;
+                    } else {
+                        rc = STEP_ERROR;
+                    }
+                } else {
+                    rc = STEP_SEND;
+                }
+            },
+            NeedBytes _ => {
+                rc = if consumed > 0 { STEP_CONTINUE } else { STEP_NEED_BYTES };
+            },
+            Timer _ => {
+                rc = if consumed > 0 { STEP_CONTINUE } else { STEP_NEED_BYTES };
+            },
+            Close cl => {
+                out_ev.kind = H2EventKind.Closed;
+                out_ev.error_code = cl.wire_code;
+                rc = STEP_ERROR;
+            },
+        }
+
+        if rc == STEP_CONTINUE && !wake_on_control {
+            continue;
+        }
+        // Copy only unconsumed trailing bytes (e.g. next frame in TCP segment) into rx_buf.
+        let rem = wire.len - pos;
+        if rem > 0 {
+            if rem <= rx_buf.len {
+                rx_buf[..rem].copy_from(wire[pos..]);
+                rx_len = rem;
+            } else {
+                out_ev.kind = H2EventKind.Closed;
+                return STEP_ERROR;
+            }
+        }
+        return rc;
+    }
+}
+
 // Drives wing_spar::h2_step over live seagull_tcp until one application-level
 // H2Event (Headers, Data, Trailers, StreamReset, GoAway) is delivered or the
-// connection closes. When `wake_on_control` is true, also returns `true` with
-// `H2EventKind.None` after processing inbound control frames (WINDOW_UPDATE,
-// SETTINGS, etc.) so callers can immediately flush flow-control-blocked DATA.
+// connection closes. Uses zero-copy direct `rx_slice` decoding when `rx_len == 0`
+// and direct `tx_slice` slabs for control replies. When `wake_on_control` is true,
+// also returns `true` with `H2EventKind.None` after processing inbound control frames
+// (WINDOW_UPDATE, SETTINGS, etc.) so callers can immediately flush flow-control-blocked DATA.
 coro fn h2_drive_step_ex(
     c: seagull::Conn&,
     h2: wing_spar::H2Conn&,
@@ -1769,49 +2125,50 @@ coro fn h2_drive_step_ex(
     var got_eof = false;
 
     loop {
-        let rc, tx_n = h2_step_rx_once(h2, rx_buf, rx_len, got_eof, tx_buf, out_ev, out_data);
-        if rc == STEP_DELIVER {
-            // Auto-flush any pending connection/stream WINDOW_UPDATE control frames.
-            if h2_needs_window_update(h2) {
-                let _ = h2_flush(c, h2, tx_buf, timeout_ms);
+        if rx_len > 0 || got_eof || h2.pending_close != wing_spar::ProtoError.None {
+            let rc, tx_n = h2_step_rx_once(h2, rx_buf, rx_len, got_eof, tx_buf, out_ev, out_data);
+            if rc == STEP_DELIVER {
+                // Auto-flush any pending connection/stream WINDOW_UPDATE control frames.
+                if h2_needs_window_update(h2) {
+                    let _ = h2_flush(c, h2, tx_buf, timeout_ms);
+                }
+                return true;
             }
-            return true;
-        }
-        if rc == STEP_SEND {
-            if tx_n > 0 {
-                let ok = seagull_tcp::send_bytes(c, tx_buf[..tx_n], 0, timeout_ms);
-                if !ok {
+            if rc == STEP_SEND {
+                if tx_n > 0 {
+                    let ok = seagull_tcp::send_bytes(c, tx_buf[..tx_n], 0, timeout_ms);
+                    if !ok {
+                        out_ev.kind = H2EventKind.Closed;
+                        return false;
+                    }
+                }
+                if h2.pending_close != wing_spar::ProtoError.None {
+                    let _, _ = h2_encode_flush_once(h2, tx_buf);
                     out_ev.kind = H2EventKind.Closed;
                     return false;
                 }
+                if wake_on_control {
+                    h2_event_reset(out_ev);
+                    return true;
+                }
+                continue;
             }
-            if h2.pending_close != wing_spar::ProtoError.None {
-                let _, _ = h2_encode_flush_once(h2, tx_buf);
+            if rc == STEP_CONTINUE {
+                if wake_on_control {
+                    h2_event_reset(out_ev);
+                    return true;
+                }
+                continue;
+            }
+            if rc == STEP_ERROR {
+                return false;
+            }
+            if got_eof {
                 out_ev.kind = H2EventKind.Closed;
                 return false;
             }
-            if wake_on_control {
-                h2_event_reset(out_ev);
-                return true;
-            }
-            continue;
-        }
-        if rc == STEP_CONTINUE {
-            if wake_on_control {
-                h2_event_reset(out_ev);
-                return true;
-            }
-            continue;
-        }
-        if rc == STEP_ERROR {
-            return false;
         }
 
-        // STEP_NEED_BYTES
-        if got_eof {
-            out_ev.kind = H2EventKind.Closed;
-            return false;
-        }
         let space = rx_buf.len - rx_len;
         if space <= 0 {
             out_ev.kind = H2EventKind.Closed;
@@ -1830,6 +2187,55 @@ coro fn h2_drive_step_ex(
             got_eof = true;
             continue;
         }
+
+        // Zero-copy direct parse from PBUF_RING `rx_slice` when `rx_buf` is empty.
+        if rx_len == 0 {
+            var d_tx: u16 = 0;
+            var d_len: u32 = 0;
+            let drc = h2_step_rx_direct(
+                c, h2, rx_id, n, rx_buf, rx_len, out_ev, out_data, wake_on_control, d_tx, d_len,
+            );
+            seagull::rx_recycle(c.ring, rx_id);
+            seagull::shard_metrics.rx_recycled += 1;
+            if drc == STEP_DELIVER {
+                if h2_needs_window_update(h2) {
+                    let _ = h2_flush(c, h2, tx_buf, timeout_ms);
+                }
+                return true;
+            }
+            if drc == STEP_SEND {
+                if d_len > 0 {
+                    let ok = seagull_tcp::send_all(c, d_tx, d_len, 0, timeout_ms);
+                    seagull::conn_clear_tx(c);
+                    if !ok {
+                        out_ev.kind = H2EventKind.Closed;
+                        return false;
+                    }
+                }
+                if h2.pending_close != wing_spar::ProtoError.None {
+                    let _, _ = h2_encode_flush_once(h2, tx_buf);
+                    out_ev.kind = H2EventKind.Closed;
+                    return false;
+                }
+                if wake_on_control {
+                    h2_event_reset(out_ev);
+                    return true;
+                }
+                continue;
+            }
+            if drc == STEP_CONTINUE {
+                if wake_on_control {
+                    h2_event_reset(out_ev);
+                    return true;
+                }
+                continue;
+            }
+            if drc == STEP_NEED_BYTES {
+                continue;
+            }
+            return false;
+        }
+
         if n > space {
             seagull::rx_recycle(c.ring, rx_id);
             seagull::shard_metrics.rx_recycled += 1;

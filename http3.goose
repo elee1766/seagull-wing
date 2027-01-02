@@ -314,8 +314,9 @@ fn encode_response_headers_frame<B>(
     return wing_http3::encode_headers_frame(out, sec[..]);
 }
 
-// Opens a bidirectional QUIC request stream, encodes QPACK `HEADERS` (+ optional `DATA`),
-// and writes the HTTP/3 request with FIN onto `ep`. Returns `(stream_id, ok)`.
+// Opens a bidirectional QUIC request stream, encodes QPACK `HEADERS` (+ optional
+// header-only `DATA` prefix directly on the stack — zero heap allocs, zero body copy),
+// and writes headers + `body` with FIN onto `ep`. Returns `(stream_id, ok)`.
 fn h3_client_send_request(
     ep:            seagull_wing_quic::QuicEndpointSocket&,
     h3:            H3ClientConn&,
@@ -332,12 +333,14 @@ fn h3_client_send_request(
     let h3_sid, ok_h3 = wing_http3::open_request_stream(h3.conn);
     guard ok_h3 && h3_sid == q_sid else { return 0, false; }
 
-    var wire: u8[>..] = [];
-    guard encode_request_headers_frame(method, scheme, authority, path, extra_headers, wire) else {
+    var hdr_wire: u8[..16384] = [];
+    guard encode_request_headers_frame(method, scheme, authority, path, extra_headers, hdr_wire) else {
         return 0, false;
     }
     if body.len > 0 {
-        guard wing_http3::encode_data_frame(wire, body) else {
+        var dhdr: u8[16] = [0; 16];
+        let dl, ok_dh = wing_http3::h3_edge_encode_data_frame_header(body.len as u64, dhdr[..]);
+        guard ok_dh && dl > 0 && hdr_wire.try_append(dhdr[..dl]) else {
             return 0, false;
         }
     }
@@ -356,10 +359,21 @@ fn h3_client_send_request(
         };
     }
 
-    let written, ok_w = seagull_wing_quic::endpoint_stream_write(
-        ep, h3.conn_id, q_sid, wire[..], true,
-    );
-    guard ok_w && written == wire.len else { return 0, false; }
+    if body.len == 0 {
+        let written, ok_w = seagull_wing_quic::endpoint_stream_write(
+            ep, h3.conn_id, q_sid, hdr_wire[..], true,
+        );
+        guard ok_w && written == hdr_wire.len else { return 0, false; }
+    } else {
+        let wp, ok_p = seagull_wing_quic::endpoint_stream_write(
+            ep, h3.conn_id, q_sid, hdr_wire[..], false,
+        );
+        guard ok_p && wp == hdr_wire.len else { return 0, false; }
+        let wb, ok_b = seagull_wing_quic::endpoint_stream_write(
+            ep, h3.conn_id, q_sid, body, true,
+        );
+        guard ok_b && wb == body.len else { return 0, false; }
+    }
     return q_sid, true;
 }
 
