@@ -4,7 +4,7 @@ namespace seagull_wing_dns;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.3";
-import seagull from "../seagull-perf";
+import seagull from "elee1766/seagull@main";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.dns;

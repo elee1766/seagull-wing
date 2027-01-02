@@ -9,7 +9,7 @@ import std;
 import os;
 import slot_pool;
 import goose_core from "Lemon4ksan/goose-core@v0.1.3";
-import seagull from "../../seagull-perf";
+import seagull from "elee1766/seagull@main";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.spar;

@@ -8,7 +8,7 @@ import slot_pool;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import seagull from "../../seagull-perf";
+import seagull from "elee1766/seagull@main";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@main";
 import wing_base.tls;
