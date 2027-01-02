@@ -2,7 +2,7 @@
 // built on seagull_wing.dns and seagull.udp (io_uring).
 import std;
 import os;
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import seagull from "../../seagull-perf";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@main";

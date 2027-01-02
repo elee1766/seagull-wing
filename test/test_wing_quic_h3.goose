@@ -7,7 +7,7 @@
 //      exchanged over an encrypted 1-RTT bidirectional QUIC stream on live UDP loopback.
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../../seagull-perf";
 import seagull.udp;
@@ -102,7 +102,17 @@ fn test_addr_conversions() {
         V4 => { assert(false); },
     }
 
-    print("  [ok] Addr <-> wing_quic IP16 / ASCII peer conversions");
+    // Binary QuicWireAddr round-trips (IPv4 + IPv6, zero ASCII conversion)
+    let w4, ok_w4 = seagull_wing_quic::addr_to_wire_addr(a4);
+    assert(ok_w4 && w4.len == 4 && w4.port == 4433);
+    let back4, ok_b4 = seagull_wing_quic::wire_addr_to_addr(w4);
+    assert(ok_b4 && seagull::addr_port(back4) == 4433);
+    let w6, ok_w6 = seagull_wing_quic::addr_to_wire_addr(a6);
+    assert(ok_w6 && w6.len == 16 && w6.port == 8443);
+    let back6, ok_b6 = seagull_wing_quic::wire_addr_to_addr(w6);
+    assert(ok_b6 && seagull::addr_port(back6) == 8443);
+
+    print("  [ok] Addr <-> wing_quic QuicWireAddr / IP16 / ASCII peer conversions");
 }
 
 // ---- Test 2 & 3: Live io_uring UDP QUIC v1 + HTTP/3 Loopback ----
@@ -127,7 +137,7 @@ var g_cli_done:        bool = false;
 fn server_pump_events(h3_ready: bool&, active_cid: u64&, running: bool&) {
     var qev:       wing_quic::QuicServerEvent = wing_quic::QuicServerEvent { .. };
     var hev:       wing_http3::H3EdgeEvent    = wing_http3::H3EdgeEvent { .. };
-    var stream_rx: u8[>..]                    = [];
+    var stream_rx: u8[4096]                   = [0; 4096];
 
     while seagull_wing_quic::server_poll_event(g_srv, qev) {
         if qev.kind == wing_quic::QuicServerEventKind.NeedSniCredentials {
@@ -147,8 +157,8 @@ fn server_pump_events(h3_ready: bool&, active_cid: u64&, running: bool&) {
             }
         } else if qev.kind == wing_quic::QuicServerEventKind.StreamReadable {
             assert(h3_ready && qev.conn_id == active_cid);
-            let _, ok_feed = seagull_wing_http3::h3_server_feed_quic_stream(
-                g_srv, g_srv_h3, qev.stream_id, stream_rx,
+            let _, ok_feed = seagull_wing_http3::h3_server_feed_quic_stream_into(
+                g_srv, g_srv_h3, qev.stream_id, stream_rx[..],
             );
             assert(ok_feed);
 
@@ -221,7 +231,7 @@ fn client_start_dial(srv_port: u16) -> u64 {
 
 fn client_pump_events(cid: u64, req_sent: bool&, req_sid: u64&) {
     var qev:       wing_quic::QuicEndpointEvent = wing_quic::QuicEndpointEvent { .. };
-    var stream_rx: u8[>..]                      = [];
+    var stream_rx: u8[4096]                     = [0; 4096];
 
     while seagull_wing_quic::endpoint_poll_event(g_cli, qev) {
         if qev.kind == wing_quic::QuicEndpointEventKind.HandshakeComplete {
@@ -245,8 +255,8 @@ fn client_pump_events(cid: u64, req_sent: bool&, req_sid: u64&) {
             }
         } else if qev.kind == wing_quic::QuicEndpointEventKind.StreamReadable {
             assert(req_sent && qev.conn_id == cid);
-            let h3_err, ok_h3 = seagull_wing_http3::h3_client_feed_quic_stream(
-                g_cli, g_cli_h3, qev.stream_id, stream_rx,
+            let h3_err, ok_h3 = seagull_wing_http3::h3_client_feed_quic_stream_into(
+                g_cli, g_cli_h3, qev.stream_id, stream_rx[..],
             );
             assert(ok_h3 && h3_err == wing_rfc::H3_ERR_NO_ERROR);
 

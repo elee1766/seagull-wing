@@ -6,7 +6,7 @@ namespace seagull_wing_http3;
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../seagull-perf";
 import seagull.udp;
@@ -58,26 +58,60 @@ fn h3_server_close(h3: H3ServerConn&) {
 }
 
 // Emits the three server HTTP/3 unidirectional preambles (Control + SETTINGS,
-// QPACK Encoder, QPACK Decoder) onto QUIC streams 3, 7, and 11.
+// QPACK Encoder, QPACK Decoder) onto QUIC streams 3, 7, and 11 with zero heap allocs.
 fn h3_server_send_preambles(
     srv: seagull_wing_quic::QuicServerSocket&,
     h3:  H3ServerConn&,
 ) -> bool {
     if h3.preambles_sent { return true; }
-    var ctrl: u8[>..] = [];
-    var qenc: u8[>..] = [];
-    var qdec: u8[>..] = [];
-    guard wing_http3::h3_edge_encode_uni_preambles(h3.sess, ctrl, qenc, qdec) else {
-        return false;
-    }
-    let w3, ok3 = seagull_wing_quic::server_stream_write(srv, h3.conn_id, SRV_UNI_CTRL_STREAM, ctrl[..], false);
-    let w7, ok7 = seagull_wing_quic::server_stream_write(srv, h3.conn_id, SRV_UNI_QENC_STREAM, qenc[..], false);
-    let w11, ok11 = seagull_wing_quic::server_stream_write(srv, h3.conn_id, SRV_UNI_QDEC_STREAM, qdec[..], false);
-    guard ok3 && w3 == ctrl.len && ok7 && w7 == qenc.len && ok11 && w11 == qdec.len else {
+    var ctrl: u8[256] = [0; 256];
+    var qenc: u8[64]  = [0; 64];
+    var qdec: u8[64]  = [0; 64];
+    let n_ctrl, n_qenc, n_qdec, ok_enc = wing_http3::h3_edge_encode_uni_preambles_into(
+        h3.sess, ctrl[..], qenc[..], qdec[..],
+    );
+    guard ok_enc else { return false; }
+    let w3, ok3 = seagull_wing_quic::server_stream_write(srv, h3.conn_id, SRV_UNI_CTRL_STREAM, ctrl[..n_ctrl], false);
+    let w7, ok7 = seagull_wing_quic::server_stream_write(srv, h3.conn_id, SRV_UNI_QENC_STREAM, qenc[..n_qenc], false);
+    let w11, ok11 = seagull_wing_quic::server_stream_write(srv, h3.conn_id, SRV_UNI_QDEC_STREAM, qdec[..n_qdec], false);
+    guard ok3 && w3 == n_ctrl && ok7 && w7 == n_qenc && ok11 && w11 == n_qdec else {
         return false;
     }
     h3.preambles_sent = true;
     return true;
+}
+
+// Zero-alloc variant: drains available bytes from QUIC `stream_id` into caller-owned
+// slice `scratch` via `server_stream_read_into` and feeds `h3.sess`.
+fn h3_server_feed_quic_stream_into(
+    srv:       seagull_wing_quic::QuicServerSocket&,
+    h3:        H3ServerConn&,
+    stream_id: u64,
+    scratch:   u8[:],
+) -> i64, bool {
+    let is_uni = wing_quic::is_uni_stream(stream_id);
+    let is_bidi = wing_quic::is_bidi_stream(stream_id);
+    var total: i64 = 0;
+    loop {
+        var fin = false;
+        let nr = seagull_wing_quic::server_stream_read_into(srv, h3.conn_id, stream_id, scratch, fin);
+        guard nr >= 0 else { return -1, false; }
+        if nr == 0 && !fin {
+            break;
+        }
+        var ok = true;
+        if is_uni {
+            ok = wing_http3::h3_edge_feed_uni_stream(h3.sess, stream_id, scratch[..nr], fin);
+        } else if is_bidi {
+            ok = wing_http3::h3_edge_feed_bidi_stream(h3.sess, stream_id, scratch[..nr], fin);
+        }
+        guard ok else { return total, false; }
+        total += nr;
+        if fin || nr < scratch.len {
+            break;
+        }
+    }
+    return total, true;
 }
 
 // Reads available bytes from QUIC `stream_id` on `srv` and feeds them into `h3.sess`
@@ -106,7 +140,8 @@ fn h3_server_poll_event(h3: H3ServerConn&, out_ev: wing_http3::H3EdgeEvent&) -> 
     return wing_http3::h3_edge_poll_event(h3.sess, out_ev);
 }
 
-// Encodes QPACK `HEADERS` + optional `DATA` frame and writes them onto QUIC `stream_id`.
+// Encodes QPACK `HEADERS` + optional header-only `DATA` prefix directly into a stack slice
+// (zero heap allocs, zero body copy) and writes headers + `body` straight onto QUIC `stream_id`.
 fn h3_server_send_response(
     srv:         seagull_wing_quic::QuicServerSocket&,
     h3:          H3ServerConn&,
@@ -116,19 +151,34 @@ fn h3_server_send_response(
     body:        const u8[:],
     end_stream:  bool = true,
 ) -> bool {
-    var wire: u8[>..] = [];
-    guard wing_http3::h3_edge_encode_response_headers(h3.sess, status_code, headers, wire) else {
-        return false;
-    }
-    if body.len > 0 {
-        guard wing_http3::h3_edge_encode_data_frame(body, wire) else {
-            return false;
-        }
-    }
-    let written, ok = seagull_wing_quic::server_stream_write(
-        srv, h3.conn_id, stream_id, wire[..], end_stream,
+    var hdr_buf: u8[4096] = [0; 4096];
+    let hlen = wing_http3::h3_edge_encode_response_headers_into(
+        h3.sess, status_code, headers, hdr_buf[..],
     );
-    return ok && written == wire.len;
+    guard hlen > 0 else { return false; }
+
+    if body.len == 0 {
+        let written, ok = seagull_wing_quic::server_stream_write(
+            srv, h3.conn_id, stream_id, hdr_buf[..hlen], end_stream,
+        );
+        return ok && written == hlen;
+    }
+
+    let dlen, ok_dh = wing_http3::h3_edge_encode_data_frame_header(
+        body.len as u64, hdr_buf[hlen..],
+    );
+    guard ok_dh && dlen > 0 else { return false; }
+
+    let prefix_len = hlen + dlen;
+    let wp, ok_p = seagull_wing_quic::server_stream_write(
+        srv, h3.conn_id, stream_id, hdr_buf[..prefix_len], false,
+    );
+    guard ok_p && wp == prefix_len else { return false; }
+
+    let wb, ok_b = seagull_wing_quic::server_stream_write(
+        srv, h3.conn_id, stream_id, body, end_stream,
+    );
+    return ok_b && wb == body.len;
 }
 
 // ---- Client-Side HTTP/3 Connection Bridge (`wing_http3::Connection` + `QuicEndpointSocket`) ----
@@ -311,6 +361,32 @@ fn h3_client_send_request(
     );
     guard ok_w && written == wire.len else { return 0, false; }
     return q_sid, true;
+}
+
+// Zero-alloc variant: drains available bytes from QUIC `stream_id` into caller-owned
+// slice `scratch` via `endpoint_stream_read_into` and feeds `h3.conn`.
+fn h3_client_feed_quic_stream_into(
+    ep:        seagull_wing_quic::QuicEndpointSocket&,
+    h3:        H3ClientConn&,
+    stream_id: u64,
+    scratch:   u8[:],
+) -> u64, bool {
+    let is_bidi = wing_quic::is_bidi_stream(stream_id);
+    loop {
+        var fin = false;
+        let nr = seagull_wing_quic::endpoint_stream_read_into(ep, h3.conn_id, stream_id, scratch, fin);
+        guard nr >= 0 else { return wing_rfc::H3_ERR_INTERNAL, false; }
+        if nr == 0 && !fin {
+            return wing_rfc::H3_ERR_NO_ERROR, true;
+        }
+        let err = wing_http3::handle_stream_data(h3.conn, stream_id, is_bidi, scratch[..nr], fin);
+        if err != wing_rfc::H3_ERR_NO_ERROR {
+            return err, false;
+        }
+        if fin || nr < scratch.len {
+            return wing_rfc::H3_ERR_NO_ERROR, true;
+        }
+    }
 }
 
 // Reads available bytes from QUIC `stream_id` on `ep` and feeds them into `h3.conn`.

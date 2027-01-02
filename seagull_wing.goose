@@ -10,6 +10,6 @@
 namespace seagull_wing;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import seagull from "../seagull-perf";
 import wing_base from "Lemon4ksan/goose-wing@main";

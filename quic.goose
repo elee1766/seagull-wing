@@ -6,7 +6,7 @@ namespace seagull_wing_quic;
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../seagull-perf";
 import seagull.udp;
@@ -135,7 +135,29 @@ fn addr_to_wing_peer(addr: seagull::Addr, out_ip: u8[..64]&) -> u16, bool {
     return port, ok;
 }
 
-// Parses `wing_quic`'s ASCII `peer_ip` + `port` (from `*_poll_transmit`) into `seagull::Addr`.
+// Converts `seagull::Addr` (V4/V6) directly into `wing_quic::QuicWireAddr` (zero ASCII formatting).
+fn addr_to_wire_addr(addr: seagull::Addr) -> wing_quic::QuicWireAddr, bool {
+    match addr {
+        V4 v => { return wing_quic::new_wire_addr(v.ip[..], v.port); },
+        V6 v => { return wing_quic::new_wire_addr(v.ip[..], v.port); },
+    }
+    return wing_quic::QuicWireAddr { .. }, false;
+}
+
+// Converts `wing_quic::QuicWireAddr` directly back into `seagull::Addr` (zero ASCII parsing).
+fn wire_addr_to_addr(w: const wing_quic::QuicWireAddr&) -> seagull::Addr, bool {
+    guard w.port > 0 else { return seagull::addr_any_v4(0), false; }
+    let v4, is_v4 = wing_quic::wire_addr_v4_bytes(w);
+    if is_v4 {
+        return seagull::Addr.V4 { ip: v4, port: w.port }, true;
+    }
+    guard w.len == 16 else { return seagull::addr_any_v4(0), false; }
+    var v6: u8[16] = [0; 16];
+    for i in 16 { v6[i] = w.bytes[i]; }
+    return seagull::Addr.V6 { ip: v6, port: w.port }, true;
+}
+
+// Parses `wing_quic`'s ASCII `peer_ip` + `port` into `seagull::Addr`.
 fn wing_peer_to_addr(peer_ip: const u8[:], port: u16) -> seagull::Addr, bool {
     let ip, ok = url::parse_ip_addr(peer_ip);
     guard ok && ip.family != url::IpFamily.Unknown else {
@@ -189,7 +211,6 @@ struct QuicServerSocket {
     local_port: u16                           = 0,
     ep:         wing_quic::QuicServerEndpoint = wing_quic::QuicServerEndpoint { .. },
     rx_meta:    seagull::DgramMeta            = zero_dgram_meta(),
-    tx_pkt:     u8[..1500]                    = [],
 }
 
 fn server_open(
@@ -221,7 +242,6 @@ fn server_open(
         local_port: port_i as u16,
         ep:         ep,
         rx_meta:    zero_dgram_meta(),
-        tx_pkt:     [],
     }, true;
 }
 
@@ -241,7 +261,7 @@ fn server_close(srv: QuicServerSocket&) {
 }
 
 // Feeds all `UDP_GRO` segments from a received `PBUF_RING` buffer into `srv.ep`
-// and recycles `rx_id` back to the shard ring. Returns the number of segments fed.
+// using binary `QuicWireAddr` + zero-copy `dgram_segment_slice` and recycles `rx_id`.
 fn server_feed_rx(
     srv:    QuicServerSocket&,
     rx_id:  u16,
@@ -250,9 +270,8 @@ fn server_feed_rx(
 ) -> u32 {
     defer seagull::rx_recycle(seagull::reactor.ring, rx_id);
 
-    var peer_ip: u8[..64] = [];
-    let peer_port, ok_peer = addr_to_wing_peer(meta.peer, peer_ip);
-    guard ok_peer && peer_port > 0 else { return 0; }
+    let peer, ok_peer = addr_to_wire_addr(meta.peer);
+    guard ok_peer else { return 0; }
 
     let ts = safe_now_ns(now_ns);
     let nseg = seagull_udp::dgram_gro_count(meta);
@@ -263,12 +282,25 @@ fn server_feed_rx(
         if seg.len == 0 || seg.len > MAX_DGRAM_BUF_BYTES {
             continue;
         }
-        let _ = wing_quic::quic_server_feed_datagram(
-            srv.ep, seg, peer_ip[..], peer_port, ts,
-        );
+        let _ = wing_quic::quic_server_feed_datagram_addr(srv.ep, seg, peer, ts);
         fed += 1;
     }
     return fed;
+}
+
+// Non-yielding helper: seals one outbound QUIC packet directly into Goose-owned `tx_slice(tx_id)`.
+fn poll_server_tx_into_slab(
+    ep:       wing_quic::QuicServerEndpoint&,
+    ts:       u64,
+    tx_id:    u16,
+    out_peer: wing_quic::QuicWireAddr&,
+) -> i64 {
+    let dst = seagull::tx_slice(tx_id);
+    var pkt_len: i64 = 0;
+    guard wing_quic::quic_server_poll_transmit_addr_into(ep, ts, dst, pkt_len, out_peer) else {
+        return 0;
+    }
+    return pkt_len;
 }
 
 // Receives one UDP datagram (or `UDP_GRO` batch) via `seagull_udp::recv_dgram`
@@ -294,34 +326,42 @@ coro fn server_recv_once(
     return fed as i32;
 }
 
-// Polls ready outbound encrypted datagrams from `srv.ep` and transmits each
-// over `io_uring` UDP via `seagull_udp::send_dgram_bytes`.
+// Polls ready outbound encrypted datagrams from `srv.ep` DIRECTLY into a registered
+// `tx_slice` (zero copy, binary `QuicWireAddr`) and transmits via `seagull_udp::send_dgram`.
 coro fn server_flush_tx(
     srv:        QuicServerSocket&,
     now_ns:     u64,
     max_pkts:   u32 = DEFAULT_MAX_TX_BURST,
     timeout_ms: u32 = DEFAULT_TX_TIMEOUT_MS,
 ) -> u32 resume seagull::Event {
+    let ring = seagull::reactor.ring;
+    let raw_tx = seagull::tx_alloc(ring, false);
+    if raw_tx < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0;
+    }
+    let tx_id = raw_tx as u16;
     let ts = safe_now_ns(now_ns);
-    var out_ip:   u8[..64] = [];
-    var out_port: u16      = 0;
-    var sent_cnt: u32      = 0;
+    var peer = wing_quic::QuicWireAddr { .. };
+    var sent_cnt: u32 = 0;
 
     for _ in max_pkts {
-        if !wing_quic::quic_server_poll_transmit(srv.ep, ts, srv.tx_pkt, out_ip, out_port) {
+        let pkt_len = poll_server_tx_into_slab(srv.ep, ts, tx_id, peer);
+        if pkt_len <= 0 {
             break;
         }
-        let dst, ok_dst = wing_peer_to_addr(out_ip[..], out_port);
-        if !ok_dst || srv.tx_pkt.len == 0 {
+        let dst, ok_dst = wire_addr_to_addr(peer);
+        if !ok_dst {
             continue;
         }
-        let ok_send = seagull_udp::send_dgram_bytes(
-            srv.fd, srv.fixed, srv.tx_pkt[..], dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
+        let ok_send = seagull_udp::send_dgram(
+            srv.fd, srv.fixed, tx_id, pkt_len as u32, dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
         );
         if ok_send {
             sent_cnt += 1;
         }
     }
+    seagull::tx_free(ring, tx_id);
     return sent_cnt;
 }
 
@@ -346,6 +386,16 @@ fn server_stream_read(
     out_fin:   bool&,
 ) -> i64 {
     return wing_quic::quic_server_stream_read(srv.ep, conn_id, stream_id, out, out_fin);
+}
+
+fn server_stream_read_into(
+    srv:       QuicServerSocket&,
+    conn_id:   u64,
+    stream_id: u64,
+    out:       u8[:],
+    out_fin:   bool&,
+) -> i64 {
+    return wing_quic::quic_server_stream_read_into(srv.ep, conn_id, stream_id, out, out_fin);
 }
 
 fn server_stream_write(
@@ -378,7 +428,6 @@ struct QuicEndpointSocket {
     local_port: u16                     = 0,
     ep:         wing_quic::QuicEndpoint = wing_quic::QuicEndpoint { .. },
     rx_meta:    seagull::DgramMeta      = zero_dgram_meta(),
-    tx_pkt:     u8[..1500]              = [],
 }
 
 fn endpoint_open(
@@ -407,7 +456,6 @@ fn endpoint_open(
         local_port: port_i as u16,
         ep:         ep,
         rx_meta:    zero_dgram_meta(),
-        tx_pkt:     [],
     }, true;
 }
 
@@ -426,7 +474,7 @@ fn endpoint_close(sock: QuicEndpointSocket&) {
     sock.local_port = 0;
 }
 
-// Initiates an outbound client QUIC connection to `peer` on `sock`.
+// Initiates an outbound client QUIC connection to `peer` on `sock` using binary `QuicWireAddr`.
 fn endpoint_dial(
     sock:      QuicEndpointSocket&,
     peer:      seagull::Addr,
@@ -434,16 +482,15 @@ fn endpoint_dial(
     tls_cfg:   const wing_tls::ClientHandshakeConfig&,
     now_ns:    u64,
 ) -> u64, bool {
-    var peer_ip: u8[..64] = [];
-    let peer_port, ok_peer = addr_to_wing_peer(peer, peer_ip);
-    guard ok_peer && peer_port > 0 else { return 0, false; }
-    return wing_quic::quic_endpoint_dial(
-        sock.ep, peer_ip[..], peer_port, alpn_wire, tls_cfg, safe_now_ns(now_ns),
+    let wpeer, ok_peer = addr_to_wire_addr(peer);
+    guard ok_peer else { return 0, false; }
+    return wing_quic::quic_endpoint_dial_addr(
+        sock.ep, wpeer, alpn_wire, tls_cfg, safe_now_ns(now_ns),
     );
 }
 
 // Feeds all `UDP_GRO` segments from a received `PBUF_RING` buffer into `sock.ep`
-// and recycles `rx_id`. Returns the number of segments fed.
+// using binary `QuicWireAddr` + zero-copy `dgram_segment_slice` and recycles `rx_id`.
 fn endpoint_feed_rx(
     sock:   QuicEndpointSocket&,
     rx_id:  u16,
@@ -452,9 +499,8 @@ fn endpoint_feed_rx(
 ) -> u32 {
     defer seagull::rx_recycle(seagull::reactor.ring, rx_id);
 
-    var peer_ip: u8[..64] = [];
-    let peer_port, ok_peer = addr_to_wing_peer(meta.peer, peer_ip);
-    guard ok_peer && peer_port > 0 else { return 0; }
+    let peer, ok_peer = addr_to_wire_addr(meta.peer);
+    guard ok_peer else { return 0; }
 
     let ts = safe_now_ns(now_ns);
     let nseg = seagull_udp::dgram_gro_count(meta);
@@ -465,12 +511,25 @@ fn endpoint_feed_rx(
         if seg.len == 0 || seg.len > MAX_DGRAM_BUF_BYTES {
             continue;
         }
-        let _ = wing_quic::quic_endpoint_feed_datagram(
-            sock.ep, seg, peer_ip[..], peer_port, ts,
-        );
+        let _ = wing_quic::quic_endpoint_feed_datagram_addr(sock.ep, seg, peer, ts);
         fed += 1;
     }
     return fed;
+}
+
+// Non-yielding helper: seals one outbound QUIC packet directly into Goose-owned `tx_slice(tx_id)`.
+fn poll_endpoint_tx_into_slab(
+    ep:       wing_quic::QuicEndpoint&,
+    ts:       u64,
+    tx_id:    u16,
+    out_peer: wing_quic::QuicWireAddr&,
+) -> i64 {
+    let dst = seagull::tx_slice(tx_id);
+    var pkt_len: i64 = 0;
+    guard wing_quic::quic_endpoint_poll_transmit_addr_into(ep, ts, dst, pkt_len, out_peer) else {
+        return 0;
+    }
+    return pkt_len;
 }
 
 // Receives one UDP datagram (or `UDP_GRO` batch) via `seagull_udp::recv_dgram`
@@ -496,34 +555,42 @@ coro fn endpoint_recv_once(
     return fed as i32;
 }
 
-// Polls ready outbound encrypted datagrams from `sock.ep` and transmits each
-// over `io_uring` UDP via `seagull_udp::send_dgram_bytes`.
+// Polls ready outbound encrypted datagrams from `sock.ep` DIRECTLY into a registered
+// `tx_slice` (zero copy, binary `QuicWireAddr`) and transmits via `seagull_udp::send_dgram`.
 coro fn endpoint_flush_tx(
     sock:       QuicEndpointSocket&,
     now_ns:     u64,
     max_pkts:   u32 = DEFAULT_MAX_TX_BURST,
     timeout_ms: u32 = DEFAULT_TX_TIMEOUT_MS,
 ) -> u32 resume seagull::Event {
+    let ring = seagull::reactor.ring;
+    let raw_tx = seagull::tx_alloc(ring, false);
+    if raw_tx < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return 0;
+    }
+    let tx_id = raw_tx as u16;
     let ts = safe_now_ns(now_ns);
-    var out_ip:   u8[..64] = [];
-    var out_port: u16      = 0;
-    var sent_cnt: u32      = 0;
+    var peer = wing_quic::QuicWireAddr { .. };
+    var sent_cnt: u32 = 0;
 
     for _ in max_pkts {
-        if !wing_quic::quic_endpoint_poll_transmit(sock.ep, ts, sock.tx_pkt, out_ip, out_port) {
+        let pkt_len = poll_endpoint_tx_into_slab(sock.ep, ts, tx_id, peer);
+        if pkt_len <= 0 {
             break;
         }
-        let dst, ok_dst = wing_peer_to_addr(out_ip[..], out_port);
-        if !ok_dst || sock.tx_pkt.len == 0 {
+        let dst, ok_dst = wire_addr_to_addr(peer);
+        if !ok_dst {
             continue;
         }
-        let ok_send = seagull_udp::send_dgram_bytes(
-            sock.fd, sock.fixed, sock.tx_pkt[..], dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
+        let ok_send = seagull_udp::send_dgram(
+            sock.fd, sock.fixed, tx_id, pkt_len as u32, dst, seagull::OptIp.None, 0, 0, 0, timeout_ms,
         );
         if ok_send {
             sent_cnt += 1;
         }
     }
+    seagull::tx_free(ring, tx_id);
     return sent_cnt;
 }
 
@@ -556,6 +623,16 @@ fn endpoint_stream_read(
     out_fin:   bool&,
 ) -> i64 {
     return wing_quic::quic_endpoint_stream_read(sock.ep, conn_id, stream_id, out, out_fin);
+}
+
+fn endpoint_stream_read_into(
+    sock:      QuicEndpointSocket&,
+    conn_id:   u64,
+    stream_id: u64,
+    out:       u8[:],
+    out_fin:   bool&,
+) -> i64 {
+    return wing_quic::quic_endpoint_stream_read_into(sock.ep, conn_id, stream_id, out, out_fin);
 }
 
 fn endpoint_stream_write(

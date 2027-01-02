@@ -4,7 +4,7 @@
 namespace seagull_wing_http;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import seagull from "../seagull-perf";
 import seagull.tcp;
 import wing_base from "Lemon4ksan/goose-wing@main";
@@ -1397,6 +1397,109 @@ coro fn h2_try_send_data(
         }
         off += consumed;
         if off >= data.len {
+            return off;
+        }
+    }
+    return off;
+}
+
+// Non-yielding helper: debits H2 stream + connection flow-control windows via
+// `wing_spar::h2_prepare_data_frame`, writes only the 9-byte DATA frame header directly
+// into a small TX slab (`tx_slice`), and stages a 2-iovec scatter-gather `send_iov`
+// pairing `[IOV_SRC_TX (9B header), payload_src (payload_id @ payload_off, take bytes)]`.
+fn stage_h2_data_iov(
+    c:           seagull::Conn&,
+    h2:          wing_spar::H2Conn&,
+    stream_id:   u32,
+    payload_src: u8,
+    payload_id:  u16,
+    payload_off: u32,
+    payload_rem: u32,
+    end_stream:  bool,
+) -> i32, u16, u32, u32 {
+    let raw_id = seagull::tx_alloc(c.ring, false);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return STEP_ERROR, 0, 0, 0;
+    }
+    let hdr_tx = raw_id as u16;
+    let hdr_dst = seagull::tx_slice(hdr_tx);
+    let take_i64, eff = wing_spar::h2_prepare_data_frame(
+        h2, stream_id, payload_rem, end_stream, hdr_dst,
+    );
+    var hdr_len: u32 = 0;
+    let rc = match eff {
+        Send s => {
+            hdr_len = s.data.len as u32;
+            STEP_SEND
+        },
+        NeedBytes _ => STEP_NEED_BYTES,
+        _ => STEP_ERROR,
+    };
+    if rc != STEP_SEND || hdr_len == 0 {
+        seagull::tx_free(c.ring, hdr_tx);
+        return rc, 0, 0, 0;
+    }
+    let take = take_i64 as u32;
+    let r0 = seagull::tx_iov_reset(c.ring, hdr_tx);
+    let p1 = seagull::tx_iov_push(c.ring, hdr_tx, seagull_tcp::IOV_SRC_TX, hdr_tx, 0, hdr_len);
+    var p2: i32 = 0;
+    if take > 0 {
+        p2 = seagull::tx_iov_push(c.ring, hdr_tx, payload_src, payload_id, payload_off, take);
+    }
+    if r0 < 0 || p1 < 0 || p2 < 0 {
+        seagull::tx_free(c.ring, hdr_tx);
+        return STEP_ERROR, 0, 0, 0;
+    }
+    seagull::conn_park_tx(c, hdr_tx);
+    return STEP_SEND, hdr_tx, hdr_len + take, take;
+}
+
+// Zero-copy scatter-gather HTTP/2 DATA sender: pairs each 9-byte H2 DATA frame header
+// (written directly into a small TX slab via `h2_prepare_data_frame`) with the caller's
+// registered slab (`IOV_SRC_DMA`, `IOV_SRC_TX`, or `IOV_SRC_RX`) in one `send_iov` SQE.
+// Returns new byte offset (`== total_len` when done, `< total_len` if flow-control blocked,
+// or `-1` on error).
+coro fn h2_try_send_data_slab(
+    c:           seagull::Conn&,
+    h2:          wing_spar::H2Conn&,
+    stream_id:   u32,
+    payload_src: u8,
+    payload_id:  u16,
+    start_off:   u32,
+    total_len:   u32,
+    end_stream:  bool,
+    flags:       u8,
+    timeout_ms:  u32,
+) -> i64 resume seagull::Event {
+    var off: u32 = start_off;
+    loop {
+        let rem: u32 = if off < total_len { total_len - off } else { 0 };
+        let rc, hdr_tx, wire_len, take = stage_h2_data_iov(
+            c, h2, stream_id, payload_src, payload_id, off, rem, end_stream,
+        );
+        if rc == STEP_NEED_BYTES {
+            return off;
+        }
+        if rc != STEP_SEND {
+            return -1;
+        }
+        let more = off + take < total_len;
+        let send_flags: u8 = if more { flags | seagull::SEND_F_MORE } else { flags };
+        var sf = seagull_tcp::send_iov { c, hdr_tx, send_flags, timeout_ms };
+        var sev = seagull::Event.Started;
+        loop {
+            let w, more_s = resume(sf, sev);
+            if !more_s { break; }
+            sev = yield w;
+        }
+        let sent, ok = result(sf);
+        seagull::conn_clear_tx(c);
+        if !ok || sent != wire_len {
+            return -1;
+        }
+        off += take;
+        if off >= total_len {
             return off;
         }
     }

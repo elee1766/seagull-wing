@@ -12,7 +12,7 @@
 import std;
 import os;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import url from "Lemon4ksan/goose-url@v0.1.0";
 import seagull from "../../seagull-perf";
 import seagull.udp;
@@ -319,18 +319,17 @@ fn send_h3_route_response(
     );
 }
 
-fn flush_qpack_decoder_stream(slot_idx: i64, qdec_out: u8[>..]&) {
+fn flush_qpack_decoder_stream(slot_idx: i64, qdec_buf: u8[:]) {
     guard slot_idx >= 0 && slot_idx < g_conns.len && g_conns[slot_idx].active else { return; }
-    qdec_out.clear();
-    let n = wing_http3::h3_edge_drain_qpack_decoder(g_conns[slot_idx].h3.sess, qdec_out);
-    if n > 0 && qdec_out.len > 0 {
+    let n = wing_http3::h3_edge_drain_qpack_decoder_into(g_conns[slot_idx].h3.sess, qdec_buf);
+    if n > 0 {
         let _, _ = seagull_wing_quic::server_stream_write(
-            g_srv, g_conns[slot_idx].conn_id, seagull_wing_http3::SRV_UNI_QDEC_STREAM, qdec_out[..], false,
+            g_srv, g_conns[slot_idx].conn_id, seagull_wing_http3::SRV_UNI_QDEC_STREAM, qdec_buf[..n], false,
         );
     }
 }
 
-fn drain_h3_events(slot_idx: i64, hev: wing_http3::H3EdgeEvent&, qdec_out: u8[>..]&) {
+fn drain_h3_events(slot_idx: i64, hev: wing_http3::H3EdgeEvent&, qdec_buf: u8[:]) {
     guard slot_idx >= 0 && slot_idx < g_conns.len && g_conns[slot_idx].active else { return; }
     let conn_id = g_conns[slot_idx].conn_id;
 
@@ -381,7 +380,7 @@ fn drain_h3_events(slot_idx: i64, hev: wing_http3::H3EdgeEvent&, qdec_out: u8[>.
         }
     }
 
-    flush_qpack_decoder_stream(slot_idx, qdec_out);
+    flush_qpack_decoder_stream(slot_idx, qdec_buf);
 }
 
 // ---- QUIC Event Pumping & Timer Calculation ----
@@ -389,8 +388,8 @@ fn drain_h3_events(slot_idx: i64, hev: wing_http3::H3EdgeEvent&, qdec_out: u8[>.
 fn server_pump_events() {
     var qev:       wing_quic::QuicServerEvent = wing_quic::QuicServerEvent { .. };
     var hev:       wing_http3::H3EdgeEvent    = wing_http3::H3EdgeEvent { .. };
-    var stream_rx: u8[>..]                    = [];
-    var qdec_out:  u8[>..]                    = [];
+    var stream_rx: u8[16384]                  = [0; 16384];
+    var qdec_buf:  u8[256]                    = [0; 256];
 
     while seagull_wing_quic::server_poll_event(g_srv, qev) {
         if qev.kind == wing_quic::QuicServerEventKind.NeedSniCredentials {
@@ -435,17 +434,17 @@ fn server_pump_events() {
             if idx < 0 {
                 continue;
             }
-            let _, _ = seagull_wing_http3::h3_server_feed_quic_stream(
-                g_srv, g_conns[idx].h3, qev.stream_id, stream_rx,
+            let _, _ = seagull_wing_http3::h3_server_feed_quic_stream_into(
+                g_srv, g_conns[idx].h3, qev.stream_id, stream_rx[..],
             );
             // Always drain H3 events even if feed returned false, so ProtocolError is handled.
-            drain_h3_events(idx, hev, qdec_out);
+            drain_h3_events(idx, hev, qdec_buf[..]);
         } else if qev.kind == wing_quic::QuicServerEventKind.StreamReset {
             free_pending_req(qev.conn_id, qev.stream_id);
             let idx = find_conn_slot(qev.conn_id);
             if idx >= 0 {
                 wing_http3::h3_edge_reset_stream(g_conns[idx].h3.sess, qev.stream_id);
-                drain_h3_events(idx, hev, qdec_out);
+                drain_h3_events(idx, hev, qdec_buf[..]);
             }
         } else if qev.kind == wing_quic::QuicServerEventKind.ConnectionClosed {
             free_conn_slot(qev.conn_id);

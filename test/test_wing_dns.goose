@@ -6,7 +6,7 @@
 //        - AAAA ("v6.example.test"  -> 2001:db8::1,   dns_first_ipv6 -> Addr.V6)
 //        - TXT  ("txt.example.test" -> "seagull-dns-ok", including TimedOut retry)
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import seagull from "../../seagull-perf";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@main";

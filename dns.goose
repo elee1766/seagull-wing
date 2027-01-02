@@ -3,7 +3,7 @@
 namespace seagull_wing_dns;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import seagull from "../seagull-perf";
 import seagull.udp;
 import wing_base from "Lemon4ksan/goose-wing@main";
@@ -257,17 +257,40 @@ fn dns_consume_rx_dgram(
     return 1;
 }
 
-// Shard-local scratch buffers used synchronously around sub-coroutine yields
-// (never live across coroutine suspensions across concurrent tasks:
-// `dns_tx_scratch` is copied into the TX slab before `send_dgram_bytes` yields,
-// and `dns_rx_meta` is written by `recv_dgram` and consumed immediately on resume).
-var dns_tx_scratch: u8[..512]          = [];
-var dns_rx_meta:    seagull::DgramMeta = empty_dgram_meta();
+// Non-yielding zero-copy helper: encodes EDNS0 (or plain fallback) DNS query
+// directly into Goose-owned `tx_slice(slab_tx_id)` via `wing_dns::build_query*_into`.
+fn dns_stage_query_tx(
+    slab_tx_id: u16,
+    name:       const u8[:],
+    qtype:      u16,
+    tx_id:      u16,
+) -> u32, bool {
+    let dst = seagull::tx_slice(slab_tx_id);
+    let n_edns, ok_edns = wing_dns::build_query_edns_into(
+        name,
+        qtype,
+        tx_id,
+        wing_dns::Edns0Options { .. },
+        dst,
+    );
+    if ok_edns && n_edns > 0 {
+        return n_edns as u32, true;
+    }
+    let n_plain, ok_plain = wing_dns::build_query_into(name, qtype, tx_id, dst);
+    if ok_plain && n_plain > 0 {
+        return n_plain as u32, true;
+    }
+    return 0, false;
+}
+
+// Shard-local RX metadata written by `recv_dgram` and consumed immediately on resume.
+var dns_rx_meta: seagull::DgramMeta = empty_dgram_meta();
 
 // Performs a non-blocking RFC 1035/6891 DNS-over-UDP query over `seagull_udp`.
-// Builds an EDNS0 wire query, transmits via `send_dgram_bytes`, waits via `recv_dgram`,
-// verifies `tx_id`, parses into `out_resp`, recycles `rx_id`, and retries on `TimedOut`
-// up to `retries` times.
+// Encodes the EDNS0 wire query ONCE directly into a registered TX slab (`tx_slice`)
+// via `build_query_edns_into`, transmits via `send_dgram`, waits via `recv_dgram`,
+// verifies `tx_id`, parses zero-copy into `out_resp`, recycles `rx_id`, and retries
+// on `TimedOut` up to `retries` times.
 coro fn dns_query_udp(
     fd:         i32,
     fixed:      bool,
@@ -279,31 +302,26 @@ coro fn dns_query_udp(
     retries:    u32,
     out_resp:   wing_dns::Response&,
 ) -> bool resume seagull::Event {
-    var query_buf: u8[..512] = [];
-    let edns_ok = wing_dns::build_query_edns(
-        name,
-        qtype,
-        tx_id,
-        wing_dns::Edns0Options { .. },
-        query_buf,
-    );
-    if !edns_ok {
-        query_buf.clear();
-        if !wing_dns::build_query(name, qtype, tx_id, query_buf) {
-            return false;
-        }
+    let ring = seagull::reactor.ring;
+    let raw_tx = seagull::tx_alloc(ring, false);
+    if raw_tx < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return false;
+    }
+    let slab_tx_id = raw_tx as u16;
+    let qlen, qok = dns_stage_query_tx(slab_tx_id, name, qtype, tx_id);
+    if !qok {
+        seagull::tx_free(ring, slab_tx_id);
+        return false;
     }
 
     var attempt: u32 = 0;
     while attempt <= retries {
-        dns_tx_scratch.clear();
-        if !dns_tx_scratch.try_append(query_buf[..]) {
-            return false;
-        }
-        let sent = seagull_udp::send_dgram_bytes(
+        let sent = seagull_udp::send_dgram(
             fd,
             fixed,
-            dns_tx_scratch[..],
+            slab_tx_id,
+            qlen,
             server,
             seagull::OptIp.None,
             0,
@@ -312,6 +330,7 @@ coro fn dns_query_udp(
             timeout_ms,
         );
         if !sent {
+            seagull::tx_free(ring, slab_tx_id);
             return false;
         }
 
@@ -336,20 +355,24 @@ coro fn dns_query_udp(
                     timed_out = true;
                     break;
                 }
+                seagull::tx_free(ring, slab_tx_id);
                 return false;
             }
 
             let status = dns_consume_rx_dgram(rx_id, dns_rx_meta, tx_id, out_resp);
             if status == 1 {
+                seagull::tx_free(ring, slab_tx_id);
                 return true;
             }
             if status < 0 {
+                seagull::tx_free(ring, slab_tx_id);
                 return false;
             }
             stray += 1;
         }
 
         if !timed_out {
+            seagull::tx_free(ring, slab_tx_id);
             return false;
         }
 
@@ -362,15 +385,23 @@ coro fn dns_query_udp(
             },
             TimedOut => {},
             Cancel   => {},
-            Closed   => { return false; },
-            Err      => { return false; },
+            Closed   => {
+                seagull::tx_free(ring, slab_tx_id);
+                return false;
+            },
+            Err      => {
+                seagull::tx_free(ring, slab_tx_id);
+                return false;
+            },
         }
 
         if attempt >= retries {
+            seagull::tx_free(ring, slab_tx_id);
             return false;
         }
         attempt += 1;
     }
+    seagull::tx_free(ring, slab_tx_id);
 
     return false;
 }

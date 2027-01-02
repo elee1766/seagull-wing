@@ -9,7 +9,7 @@ Keeping this package in a separate repository preserves `seagull`'s zero-depende
 ```goose
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";     // only needed for tls/quic/http3
-import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import goose_core from "Lemon4ksan/goose-core@v0.1.3";
 import url from "Lemon4ksan/goose-url@v0.1.0";       // only needed for tls/quic/http3
 import seagull from "elee1766/seagull@main";
 import seagull.tcp;                                  // for http / tls
